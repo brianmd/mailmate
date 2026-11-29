@@ -15,6 +15,19 @@ class TestDraft < Minitest::Test
     assert_empty out
   end
 
+  # emate (CLI11) reads an option-shaped token as an option wherever it sits
+  # and also takes `--flag=value`, so an exact match on "--send-now" was not
+  # the guarantee the command promises.
+  def test_refuses_send_now_in_any_spelling_and_position
+    [["--send-now=true", "-t", "x@y.z"], ["-t", "x@y.z", "--send-now=1"], ["-s", "--send-now"]].each do |argv|
+      actual = nil
+      out, err = capture_subprocess_io { actual = Mailmate::CLI::Draft.run(argv) }
+      assert_equal 2, actual, "mm-draft #{argv.inspect} must be refused"
+      assert_match(/refusing --send-now/, err)
+      assert_empty out
+    end
+  end
+
   def test_delegates_to_send_without_send_now
     # Stub EMATE_PATH to /usr/bin/true so the delegated Send.run exits 0.
     orig = Mailmate::CLI::Send::EMATE_PATH

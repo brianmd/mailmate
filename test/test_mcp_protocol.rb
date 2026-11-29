@@ -33,6 +33,8 @@ class TestMcpProtocol < Minitest::Test
                  "From: alice@example.com\nTo: me@example.com\nSubject: hello #{i}\n" \
                  "Date: Thu, 1 Jan 2026 12:0#{i}:00 +0000\nMessage-ID: <m#{i}@example.com>\n\nbody #{i}\n")
     end
+    # A message with a stray Latin-1 byte, as real mail has.
+    File.binwrite(File.join(inbox, "4.eml"), "From: a@example.com\nSubject: latin\n\ncaf\xE9 au lait\n".b)
   end
 
   def teardown
@@ -50,6 +52,7 @@ class TestMcpProtocol < Minitest::Test
     "resolve404" => ["resolve_id", { "id" => "99" }],
     "mailboxes"  => ["list_mailboxes", {}],
     "tags"       => ["list_tags", {}],
+    "raw_latin1" => ["message", { "id" => "4", "raw" => true }],
     "unknown"    => ["no_such_tool", {}],
     "misspelled" => ["search", { "query" => "", "limt" => 1 }],
   }.freeze
@@ -57,14 +60,14 @@ class TestMcpProtocol < Minitest::Test
   # Starts the server once, sends initialize, tools/list and every CALL,
   # and returns { "initialize" => result, "tools/list" => result, name => result }.
   # A JSON-RPC error response appears as { "error" => {...} } in place of a result.
-  def converse(protocol_version: "2025-11-25")
+  def converse(protocol_version: "2025-11-25", calls: CALLS)
     requests = [
       { jsonrpc: "2.0", id: 0, method: "initialize",
         params: { protocolVersion: protocol_version, capabilities: {}, clientInfo: { name: "test", version: "0" } } },
       { jsonrpc: "2.0", method: "notifications/initialized" },
       { jsonrpc: "2.0", id: 1, method: "tools/list" },
     ]
-    CALLS.each_with_index do |(_, (tool, args)), i|
+    calls.each_with_index do |(_, (tool, args)), i|
       requests << { jsonrpc: "2.0", id: i + 2, method: "tools/call", params: { name: tool, arguments: args } }
     end
     env = { "HOME" => File.join(@dir, "home"), "MAILMATE_APP_SUPPORT_DIR" => File.join(@dir, "store"),
@@ -81,7 +84,8 @@ class TestMcpProtocol < Minitest::Test
     assert_equal requests.count { _1[:id] }, responses.size, "one response per request, none for notifications"
 
     by_id = responses.to_h { |r| [r["id"], r["result"] || { "error" => r["error"] }] }
-    names = ["initialize", "tools/list", *CALLS.keys]
+    names = ["initialize", "tools/list", *calls.keys]
+    @server_stderr = err
     names.each_with_index.to_h { |n, i| [n, by_id.fetch(i)] }
   end
 
@@ -127,11 +131,11 @@ class TestMcpProtocol < Minitest::Test
     csv = results["csv"]
     refute csv.key?("structuredContent"), "csv is text only"
     assert_match(/^1\s*$/, text_of(csv))
-    assert_includes text_of(csv), '"matches":3', "the stats line rides in the text"
+    assert_includes text_of(csv), '"matches":4', "the stats line rides in the text"
 
     json = results["json"]["structuredContent"]
-    assert_equal %w[1 2 3], json["rows"].map { _1["id"] }.sort
-    assert_equal 3, json["stats"]["matches"]
+    assert_equal %w[1 2 3 4], json["rows"].map { _1["id"] }.sort
+    assert_equal 4, json["stats"]["matches"]
 
     yaml = results["yaml"]
     refute yaml.key?("structuredContent"), "yaml is text only"
@@ -154,8 +158,22 @@ class TestMcpProtocol < Minitest::Test
     assert_includes text_of(results["mailboxes"]), "INBOX"
     refute results["tags"]["isError"], text_of(results["tags"])
     assert_equal(-32602, results["unknown"].dig("error", "code"), "an unknown tool is a protocol error (2025-11-25)")
+    raw = results["raw_latin1"]
+    refute raw.key?("error"), "bytes that are not UTF-8 must still come back as a result"
+    assert_includes text_of(raw), "caf� au lait"
     bad = results["misspelled"]
     assert bad["isError"], "a bad argument is a tool error the model can read (2025-11-25), not a protocol error"
     assert_includes text_of(bad), 'unknown argument "limt" (did you mean "limit"?)'
+  end
+  # The test store's HOME has no ~/.config/mailmate/config.yml, so the
+  # one-time "no config" notice fires. It used to land in whichever tool
+  # call came first; on resolve_id that made the text stop being JSON and
+  # cost the result its structuredContent. It belongs on the server's own
+  # stderr, so the first call is as clean as any other.
+  def test_the_first_call_of_a_fresh_server_is_as_clean_as_any_other
+    results = converse(calls: { "resolve" => ["resolve_id", { "id" => "3" }] })
+    assert_equal 3, results["resolve"]["structuredContent"]["eml_id"]
+    assert_equal results["resolve"]["structuredContent"], JSON.parse(text_of(results["resolve"]))
+    assert_includes @server_stderr, "no config at"
   end
 end

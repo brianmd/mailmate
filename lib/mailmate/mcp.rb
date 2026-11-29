@@ -29,24 +29,36 @@ module Mailmate
     extend self
 
     # Protocol revisions this server answers to, newest first. `initialize`
-    # echoes the client's requested version when it is listed here and
-    # otherwise offers the newest (the 2025-11-25 lifecycle rule). The
-    # server's behavior is the same under every listed revision: what it
-    # uses (structuredContent and tool titles, 2025-06-18; annotations,
-    # 2025-03-26) is extra fields an older client ignores, and it never
-    # accepted a JSON-RPC batch. Until 2.3.0 it answered 2024-11-05 to
-    # everyone while sending 2025-06-18 fields.
+    # echoes the client's requested version when it is listed here (the
+    # 2025-11-25 lifecycle rule). The server's behavior is the same under
+    # every listed revision: what it uses (structuredContent and tool
+    # titles, 2025-06-18; annotations, 2025-03-26) is extra fields an older
+    # client ignores. Until 2.3.0 it answered 2024-11-05 to everyone while
+    # sending 2025-06-18 fields.
+    #
+    # 2025-03-26 is deliberately absent: it is the one revision that
+    # obliges a server to accept JSON-RPC batches, which this server
+    # rejects. A client asking for it is offered 2024-11-05, the newest
+    # listed revision that is not newer than its request, which a client
+    # of that vintage also speaks.
     #
     # Not listed: 2026-07-28, the stateless revision with no initialize
     # handshake, which needs per-request versions, server/discover and
     # resultType. Clients still open with initialize (Claude Code 2.1.330
     # requests 2025-11-25), so this server stays in the handshake era.
-    SUPPORTED_PROTOCOL_VERSIONS = %w[2025-11-25 2025-06-18 2025-03-26 2024-11-05].freeze
+    SUPPORTED_PROTOCOL_VERSIONS = %w[2025-11-25 2025-06-18 2024-11-05].freeze
     PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS.first
     SERVER_NAME      = "mailmate"
 
+    # The requested version when supported. Otherwise the newest supported
+    # version that is not newer than the request (version names are dates,
+    # so they compare as strings), and the newest of all when the request
+    # is not a version-shaped string or predates everything listed.
     def negotiate_protocol_version(requested)
-      SUPPORTED_PROTOCOL_VERSIONS.include?(requested) ? requested : PROTOCOL_VERSION
+      return requested if SUPPORTED_PROTOCOL_VERSIONS.include?(requested)
+      return PROTOCOL_VERSION unless requested.is_a?(String) && requested.match?(/\A\d{4}-\d{2}-\d{2}\z/)
+
+      SUPPORTED_PROTOCOL_VERSIONS.find { _1 <= requested } || PROTOCOL_VERSION
     end
 
     # Server-level guidance returned from `initialize`. This is the gem's
@@ -113,8 +125,8 @@ module Mailmate
           (`from:bob`, `date:today`, `after:2026-08-01`, `older_than:2w`) are
           auto-translated to quicksearch, and the rewrite is announced in the
           result — that announcement means your query was translated, not
-          that it failed. Unrecognized keys (`in:inbox`, `filename:pdf`) are
-          searched as literal text and match nothing, silently.
+          that it failed. Unrecognized keys (`filename:pdf`, `larger:5M`) are
+          searched as literal text; an empty result says so.
 
           #{Mailmate::SearchSyntax.reference(indent: "  ")}
 
@@ -146,10 +158,10 @@ module Mailmate
               type: "string",
               description: "Account, mailbox path, or smart-mailbox name. Default: all.",
             },
-            limit: { type: "integer", description: "Return at most N rows — the top N by limit_by (default: the N newest), taken after the full scan. Truncation is announced on stderr, which is included in the result." },
+            limit: { type: "integer", minimum: 0, description: "Return at most N rows — the top N by limit_by (default: the N newest), taken after the full scan. Truncation is announced on stderr, which is included in the result." },
             limit_by: { type: "string", description: "Which rows limit keeps: KEY[:asc|desc], KEY any output field (bare date/time = desc, text keys = asc). Default: date:desc (the N newest)." },
-            offset: { type: "integer", description: "Skip the first N rows of the limit_by ordering before taking limit (rows 1001-1200 = offset 1000, limit 200). Offsets drift as mail arrives; a date term in the query (d <2026-08-25) is the stable way to page." },
-            scan_limit: { type: "integer", description: "Stop SCANNING after N matches, in undefined order — a speed bound for slow body scans, never a way to pick rows. Prefer limit." },
+            offset: { type: "integer", minimum: 0, description: "Skip the first N rows of the limit_by ordering before taking limit (rows 1001-1200 = offset 1000, limit 200). Offsets drift as mail arrives; a date term in the query (d <2026-08-25) is the stable way to page." },
+            scan_limit: { type: "integer", minimum: 1, description: "Stop SCANNING after N matches, in undefined order — a speed bound for slow body scans, never a way to pick rows. Prefer limit." },
             headers_only: { type: "boolean", description: "Skip body matching (much faster on text searches)." },
             sort: { type: "string", description: "Order of the emitted rows: asc|desc|none (by date), or KEY[:asc|desc] for any output field, e.g. from, subject:desc. Ties break newest-first. Default: asc (date)." },
             european: { type: "boolean", description: "Slash dates in the query are day-first (d 9/8/2026 = Aug 9). Default: month-first American." },
@@ -263,7 +275,7 @@ module Mailmate
         name: "send",
         title: "Send mail",
         annotations: { title: "Send mail", readOnlyHint: false, destructiveHint: true },
-        description: "Send mail via MailMate's `emate` (markdown body). Recipients and subject via fields; body is the markdown source. For replies, set `in_reply_to` and `references` so recipients' clients thread the message — without them a `Re:` subject alone is not enough. MailMate generates the outgoing Message-ID automatically.",
+        description: "Send mail via MailMate's `emate` (markdown body). Recipients and subject via fields; body is the markdown source. For replies, pass `reply_to` (or `reply_all_to`, or `forward`): the threading headers, recipient and subject are derived from the parent. A `Re:` subject alone does not thread. MailMate generates the outgoing Message-ID automatically.",
         inputSchema: {
           type: "object",
           properties: {
@@ -290,7 +302,7 @@ module Mailmate
         name: "draft",
         title: "Compose draft",
         annotations: { title: "Compose draft", readOnlyHint: false, destructiveHint: false },
-        description: "Compose a draft via MailMate's `emate` (markdown body) — IDENTICAL to `send` but it never sends: the draft opens in MailMate and waits. There is no `send_now` option; use this whenever the instruction is 'write/compose but don't send'. For replies, set `in_reply_to` and `references` so the draft threads correctly. MailMate generates the outgoing Message-ID automatically.",
+        description: "Compose a draft via MailMate's `emate` (markdown body) — IDENTICAL to `send` but it never sends: the draft opens in MailMate and waits. There is no `send_now` option; use this whenever the instruction is 'write/compose but don't send'. For replies, pass `reply_to` (or `reply_all_to`, or `forward`): the threading headers, recipient and subject are derived from the parent. MailMate generates the outgoing Message-ID automatically.",
         inputSchema: {
           type: "object",
           properties: {
@@ -384,10 +396,13 @@ module Mailmate
       stdin.binmode
       stdout.binmode
       stdout.sync = true
+      # Settle the first-run config notice now, on the server's own stderr.
+      # Left to fire lazily, it landed inside the first tool call's result.
+      Mailmate.ensure_configured!(stdin: stdin)
       loop do
         line = stdin.gets
         break if line.nil?
-        line = line.strip
+        line = utf8(line).strip
         next if line.empty?
         begin
           msg = JSON.parse(line)
@@ -414,6 +429,14 @@ module Mailmate
       method = msg["method"]
       id     = msg["id"]
       params = msg["params"].is_a?(Hash) ? msg["params"] : {}
+      unless method.is_a?(String)
+        write(stdout, jsonrpc_error(id, -32600, "Invalid Request: no method"))
+        return
+      end
+      # A message without an id is a notification: never answered, and
+      # never a reason to run a tool.
+      return unless msg.key?("id")
+
       case method
       when "initialize"
         write(stdout, jsonrpc_result(id, {
@@ -491,10 +514,10 @@ module Mailmate
     # errors, so the model sees the message and can correct the call).
     #
     # Covers what these schemas use: required, additionalProperties: false,
-    # type, enum, and array items. Two deliberate leniencies, both lossless:
-    # null means "not given", and a number is accepted where a string is
-    # expected (ids are schema-typed as strings and often arrive as
-    # integers).
+    # type, enum, minimum, and array items. Two deliberate leniencies, both
+    # lossless: null means "not given", and an integer is accepted where a
+    # string is expected (ids are schema-typed as strings and often arrive
+    # as integers).
 
     # Returns a list of problem strings; empty when the arguments are valid.
     def argument_problems(tool, args)
@@ -524,7 +547,7 @@ module Mailmate
     def value_problem(schema, value)
       ok =
         case schema[:type]
-        when "string"  then value.is_a?(String) || value.is_a?(Numeric)
+        when "string"  then value.is_a?(String) || value.is_a?(Integer)
         when "boolean" then value == true || value == false
         when "integer" then value.is_a?(Integer) || (value.is_a?(Float) && value.finite? && value == value.floor)
         when "number"  then value.is_a?(Numeric)
@@ -532,10 +555,13 @@ module Mailmate
         when "object"  then value.is_a?(Hash)
         else true
         end
-      return "must be #{schema[:type] == "string" ? "a string" : article(schema[:type])}, got #{json_type(value)} #{JSON.generate(value)[0, 60]}" unless ok
+      return "must be #{article(schema[:type])}, got #{json_type(value)} #{show(value)}" unless ok
 
       if schema[:enum] && !schema[:enum].include?(value)
-        return "must be one of #{schema[:enum].join(", ")}, got #{JSON.generate(value)[0, 60]}"
+        return "must be one of #{schema[:enum].join(", ")}, got #{show(value)}"
+      end
+      if schema[:minimum] && value < schema[:minimum]
+        return "must be at least #{schema[:minimum]}, got #{show(value)}"
       end
       if schema[:type] == "array" && schema[:items]
         value.each_with_index do |item, i|
@@ -547,6 +573,10 @@ module Mailmate
     end
 
     def article(type) = "#{%w[integer array object].include?(type) ? "an" : "a"} #{type}"
+
+    # A value as shown in an error message. Infinity and NaN are numbers
+    # JSON cannot write, so fall back to Ruby's spelling for them.
+    def show(value) = (JSON.generate(value) rescue value.inspect)[0, 60]
 
     def json_type(value)
       case value
@@ -597,12 +627,11 @@ module Mailmate
       else
         argv.push("--format", format)
       end
-      # Positionals: search-string then fields. Only include if the caller
-      # gave us either — otherwise let the CLI apply its defaults.
-      if args.key?("query") || args["fields"]
-        argv << (args["query"] || "")
-        argv << args["fields"].to_s if args["fields"]
-      end
+      # Fields go by flag and the query is passed only when given, so a
+      # call with `fields` and no `query` gets the CLI's default query
+      # (today). It used to send "" as the query, which searched ALL mail.
+      argv.push("--fields", args["fields"].to_s) if args["fields"]
+      argv.push(*positional(args["query"])) if args.key?("query")
       res = run_cli(Mailmate::CLI::Search, argv)
       attach_structured_content!(res) if format == "json"
       res
@@ -624,16 +653,27 @@ module Mailmate
       res
     end
 
+    # Caller-supplied positionals (a query, an id, action words) always
+    # follow a "--", which ends option parsing. Without it a value that
+    # starts with "-" was parsed as an option: the documented negation
+    # `-is:unread` failed as "invalid option", a query of `-a` silently
+    # became --all, and a Message-ID such as `-abc@example.com` (they
+    # exist) could not be read at all. Flags therefore go BEFORE this.
+    def positional(*values)
+      ["--", *values.map(&:to_s)]
+    end
+
     def call_message(args)
-      argv = [args["id"].to_s]
+      argv = []
       argv << "--raw"       if args["raw"]
       argv << "--text-only" if args["text_only"]
       argv << "--markdown"  if args["markdown"]
+      argv.push(*positional(args["id"]))
       run_cli(Mailmate::CLI::Message, argv)
     end
 
     def call_modify(args)
-      argv = [args["id"].to_s] + Array(args["actions"]).map(&:to_s)
+      argv = []
       argv << "--dry-run"     if args["dry_run"]
       argv << "--verify"      if args["verify"]
       case args["check"]
@@ -641,6 +681,7 @@ module Mailmate
       when "defer"  then argv << "--emit-check"
       end
       argv << "--keep-window" if args["keep_window"]
+      argv.push(*positional(args["id"], *Array(args["actions"])))
       run_cli(Mailmate::CLI::Modify, argv)
     end
 
@@ -659,15 +700,48 @@ module Mailmate
     # unless another field is present", so the check moved here — dropping it
     # entirely would let a `to`-less call through to open an empty composer.
     def recipient_check(args)
-      return nil if args["to"] || args["reply_to"] || args["reply_all_to"]
-      return nil if args["forward"] && args["to"]
+      given = ->(key) { !args[key].to_s.strip.empty? }
+      return nil if given.("to") || given.("reply_to") || given.("reply_all_to")
 
       text_error("no recipient: pass `to`, or `reply_to`/`reply_all_to` to derive it from the parent. " \
                  "(`forward` derives the subject and body but not the recipient — pass `to` with it.)")
     end
 
+    PARENT_FLAGS = { "forward" => "--forward", "reply_all_to" => "--reply-all-to", "reply_to" => "--reply-to" }.freeze
+    EMATE_VALUES = %w[from to cc bcc subject].freeze
+    # What emate's parser (CLI11) takes for an option and not a value: a
+    # dash or two, then something that is not a space or the start of a
+    # number. "- agenda" and "-5% off" are values; "-x" and "--send-now=1"
+    # are options.
+    OPTION_LIKE = /\A--?[^\s\d.-]/.freeze
+
+    # Everything wrong with a compose call that the schema cannot express,
+    # as an error result, or nil. The argv built from these arguments is
+    # handed to emate, where ANY token that looks like an option is read as
+    # one, wherever it sits. An attachment of "--send-now=true" was
+    # therefore a send switch that the draft tool's exact-match guard did
+    # not see; "--header" or "--encrypt" in a subject would be read the
+    # same way. Such a value has never worked as a value, so refusing it
+    # loses nothing.
+    def compose_check(args)
+      problems = []
+      parents = PARENT_FLAGS.keys.select { args[_1] }
+      problems << "pass only one of #{PARENT_FLAGS.keys.join(", ")} (got #{parents.join(" and ")})" if parents.size > 1
+      EMATE_VALUES.each do |key|
+        next unless args[key].to_s.match?(OPTION_LIKE)
+        problems << "#{key.inspect} starts with \"-\", which MailMate's emate reads as an option, not a value"
+      end
+      Array(args["attachments"]).each do |path|
+        next if path.to_s.start_with?("/")
+        problems << "attachment #{path.to_s.inspect} must be an absolute path (starting with \"/\")"
+      end
+      return recipient_check(args) if problems.empty?
+
+      text_error("Invalid arguments; nothing was composed.\n#{problems.map { "- #{_1}" }.join("\n")}")
+    end
+
     def call_send(args)
-      (err = recipient_check(args)) and return err
+      (err = compose_check(args)) and return err
 
       argv = compose_argv(args)
       argv << "--send-now" if args["send_now"]
@@ -677,7 +751,7 @@ module Mailmate
     # `draft` mirrors `send` but never sends — it has no send_now option and
     # routes through CLI::Draft, which refuses `--send-now` outright.
     def call_draft(args)
-      (err = recipient_check(args)) and return err
+      (err = compose_check(args)) and return err
 
       argv = compose_argv(args)
       with_stdin(args["body"].to_s) { run_cli(Mailmate::CLI::Draft, argv) }
@@ -705,20 +779,18 @@ module Mailmate
       # parent, the step that is easy to get subtly wrong and impossible to
       # notice afterwards (a mis-built chain sends fine and simply doesn't
       # thread).
-      if (parent = args["reply_to"] || args["reply_all_to"] || args["forward"])
-        flag = if args["forward"] then "--forward"
-               elsif args["reply_all_to"] then "--reply-all-to"
-               else "--reply-to"
-               end
-        argv.push(flag, parent.to_s)
+      # compose_check has already refused a call naming two parents.
+      if (key = PARENT_FLAGS.keys.find { args[_1] })
+        argv.push(PARENT_FLAGS[key], args[key].to_s)
         argv << "--no-quote" if args["quote"] == false
       end
       argv
     end
 
     def call_open(args)
-      argv = [args["id"].to_s]
+      argv = []
       argv << "--print" if args["print_only"]
+      argv.push(*positional(args["id"]))
       run_cli(Mailmate::CLI::Open, argv)
     end
 
@@ -738,7 +810,7 @@ module Mailmate
     # `mmmessage --resolve`, verbatim. Its answer is always JSON, so it
     # follows the JSON half of the result rule (see attach_structured_content!).
     def call_resolve(args)
-      attach_structured_content!(run_cli(Mailmate::CLI::Message, [args["id"].to_s, "--resolve"]))
+      attach_structured_content!(run_cli(Mailmate::CLI::Message, ["--resolve", *positional(args["id"])]))
     end
 
     # ---- protocol helpers -------------------------------------------------
@@ -752,7 +824,17 @@ module Mailmate
         text << "[stderr]\n" << err
       end
       text = "(no output)" if text.empty?
-      { content: [{ type: "text", text: text }], isError: code != 0 }
+      { content: [{ type: "text", text: utf8(text) }], isError: code != 0 }
+    end
+
+    # A JSON string must be valid UTF-8, and CLI output is not always:
+    # `mmmessage --raw` switches the capture to binary, and mail carries
+    # stray Latin-1 bytes. Unscrubbed, such a result could not be
+    # serialized at all and the call failed with a protocol error. Valid
+    # UTF-8 passes through untouched; any other byte becomes U+FFFD.
+    def utf8(text)
+      text = text.dup.force_encoding(Encoding::UTF_8)
+      text.valid_encoding? ? text : text.scrub("�")
     end
 
     def with_captured_io
@@ -787,7 +869,14 @@ module Mailmate
     end
 
     def write(stdout, obj)
-      stdout.write(JSON.generate(obj) + "\n")
+      line =
+        begin
+          JSON.generate(obj)
+        rescue StandardError => e
+          # Never let an unserializable reply take the server down.
+          JSON.generate(jsonrpc_error(nil, -32603, "Internal error: reply could not be serialized (#{e.class})"))
+        end
+      stdout.write(line + "\n")
       stdout.flush
     end
 

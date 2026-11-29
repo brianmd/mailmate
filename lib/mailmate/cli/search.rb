@@ -174,7 +174,7 @@ module Mailmate
           schema:  DOCUMENT_SCHEMA,
           stats:   opts[:stats_result],
           fields:  fields,
-          rows:    opts[:document][:rows].map { |cells| fields.zip(cells).to_h },
+          rows:    opts[:document][:rows].map { |cells| fields.zip(cells.map { document_text(_1) }).to_h },
           notices: collector.notices,
         }
         # One object, two spellings: round-trip through JSON so YAML sees
@@ -182,6 +182,19 @@ module Mailmate
         plain = JSON.parse(JSON.generate(doc))
         $stdout.puts(opts[:format] == "yaml" ? YAML.dump(plain) : JSON.generate(plain))
         0
+      end
+
+      # A cell as it goes into the document. JSON strings must be valid
+      # UTF-8, and a cell can arrive tagged binary or carrying a stray
+      # Latin-1 byte from a header or an IMAP keyword. Valid UTF-8 passes
+      # through untouched; any other byte becomes U+FFFD, so one odd
+      # message cannot cost the caller the whole document.
+      def document_text(cell)
+        return cell unless cell.is_a?(String)
+        return cell if cell.encoding == Encoding::UTF_8 && cell.valid_encoding?
+
+        text = cell.dup.force_encoding(Encoding::UTF_8)
+        text.valid_encoding? ? text : text.scrub("�")
       end
 
       # The `--stats` contract: this prefix, then one JSON object, on the
@@ -204,7 +217,9 @@ module Mailmate
         if (notice = Mailmate::SearchSyntax.translation_notice(translations))
           warn notice
         end
-        fields_arg    = (opts[:fields] || argv[1] || DEFAULT_FIELDS).to_s.strip
+        # A blank fields list means "not given": zero columns is never what
+        # anyone asked for, and it printed one empty line per message.
+        fields_arg    = [opts[:fields], argv[1]].map { _1.to_s.strip }.find { !_1.empty? } || DEFAULT_FIELDS
         # `+...` means "defaults plus these"; bare list = exactly those columns.
         # Defaults already include `id` as the first column, so `+x` keeps id
         # automatic while a bare list lets callers omit it (useful for
@@ -341,6 +356,7 @@ module Mailmate
       # for existing invocations), `none` (sort only), `KEY`, or `KEY:DIR`.
       def parse_order(value, allow_none: false)
         v = value.to_s.strip
+        raise OptionParser::InvalidArgument, "an empty value (give a field, asc or desc)" if v.empty?
         return :none if v == "none" && allow_none
         return { key: "date", dir: v.to_sym } if %w[asc desc].include?(v)
         key, dir = v.split(":", 2)
@@ -436,7 +452,10 @@ module Mailmate
           o.on("--mailbox X", "Mailbox to search (default: all)") { |v| opts[:mailbox] = v }
           o.on("--fields F", "Fields list (alt to 2nd positional)") { |v| opts[:fields] = v }
           o.on("--limit N", Integer,
-               "Return at most N rows: the top N by --limit-by (default: the N newest), taken after the full scan. Announces truncation on stderr.") { |n| opts[:limit] = n }
+               "Return at most N rows: the top N by --limit-by (default: the N newest), taken after the full scan. Announces truncation on stderr.") { |n|
+            raise OptionParser::InvalidArgument, "#{n}: limit cannot be negative" if n.negative?
+            opts[:limit] = n
+          }
           o.on("--limit-by KEY[:DIR]",
                "Which rows --limit keeps. KEY is any output field; DIR is asc|desc (bare date/time = desc, text keys = asc). Default: date:desc") { |v| opts[:limit_by] = parse_order(v) }
           o.on("--offset N", Integer,
@@ -445,7 +464,10 @@ module Mailmate
             opts[:offset] = n
           }
           o.on("--scan-limit N", Integer,
-               "Stop SCANNING after N matches, in undefined order — a speed bound for slow --all body scans, never a way to pick rows. Announces on stderr.") { |n| opts[:scan_limit] = n }
+               "Stop SCANNING after N matches, in undefined order — a speed bound for slow --all body scans, never a way to pick rows. Announces on stderr.") { |n|
+            raise OptionParser::InvalidArgument, "#{n}: scan-limit must be at least 1" if n < 1
+            opts[:scan_limit] = n
+          }
           o.on("--headers-only", "Skip body matching entirely") { opts[:headers_only] = true }
           o.on("--all", "Include un-indexed messages in body matching by lazily reading and parsing each .eml. Slow (tens of seconds to minutes on large archives). Default behavior matches MailMate's UI: only check messages MailMate has body-indexed — fast, but bounded.") { opts[:all] = true }
           o.on("--exclude-quoted", "Match body only against #unquoted text — skip MailMate's #quoted index (forwarded/replied-to text). Tightens search to fresh content; gets you closer to MailMate UI's body-search result set, at the cost of missing hits in quoted sections.") { opts[:exclude_quoted] = true }

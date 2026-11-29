@@ -180,7 +180,7 @@ module Mailmate
       width = TRANSLATIONS_HELP.map { |from, _| from.length }.max
       lines = TRANSLATIONS_HELP.map { |from, to| "#{indent}  #{from.ljust(width)}  ->  #{to}" }
       lines << ""
-      lines << "#{indent}Keys with no equivalent (is: has: in: filename: ...) are searched as"
+      lines << "#{indent}Keys with no equivalent (filename: larger: in:trash ...) are searched as"
       lines << "#{indent}literal text; an empty result will call them out."
       lines.join("\n")
     end

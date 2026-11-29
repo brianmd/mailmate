@@ -1303,4 +1303,78 @@ class TestCliSearchLimitAndSort < Minitest::Test
     assert_equal 2, code
     assert_includes err, "invalid argument: --format xml"
   end
+
+  def test_json_format_survives_a_cell_that_is_not_valid_utf8
+    froms = { 1 => "caf\xE9@example.com".b, 2 => "caf\xC3\xA9@example.com".b, 3 => "plain@example.com" }
+    Dir.mktmpdir do |dir|
+      msgs = File.join(dir, "Messages.noindex", "IMAP", "acct", "INBOX.mailbox", "Messages")
+      FileUtils.mkdir_p(msgs)
+      dates = {}
+      froms.each_key do |id|
+        dates[id] = "2026-01-0#{id} 12:00:00 +0000"
+        File.write(File.join(msgs, "#{id}.eml"), "From: x@example.com\nSubject: s#{id}\n\nbody\n")
+      end
+      readers = { "#date" => FakeValueReader.new(dates), "from" => FakeValueReader.new(froms) }
+      with_config(env: { "MAILMATE_APP_SUPPORT_DIR" => dir, "MAILMATE_DISPLAY_TIMEZONE" => "+00:00" }) do
+        S.stub(:reader_for, ->(name) { readers[name] }) do
+          out, err, code = run_format("json", "id from", "--sort", "id:asc")
+          assert_equal 0, code, err
+          assert_equal ["caf�@example.com", "café@example.com", "plain@example.com"],
+                       JSON.parse(out)["rows"].map { _1["from"] },
+                       "a stray byte becomes U+FFFD; valid UTF-8 tagged binary passes through"
+        end
+      end
+    end
+  end
+
+  def test_document_text_makes_any_cell_safe_for_json
+    assert_equal "caf�", S.document_text("caf\xE9".b), "a stray byte becomes U+FFFD"
+    assert_equal "café", S.document_text("caf\xC3\xA9".b), "valid UTF-8 tagged binary passes through"
+    assert_equal Encoding::UTF_8, S.document_text("plain".b).encoding
+    plain = "already fine"
+    assert_same plain, S.document_text(plain), "a good cell is not copied"
+    assert_nil S.document_text(nil)
+    JSON.generate(S.document_text("\xFF\xFE tag".b)) # must not raise
+  end
+
+  # ---- argument edges that used to raise or misbehave ----
+
+  def usage_error(*argv)
+    code = nil
+    out, err = capture_io { code = S.run(argv) }
+    assert_equal 2, code, "#{argv.inspect} must be a usage error, got: #{err}"
+    assert_empty out
+    err
+  end
+
+  def test_a_negative_limit_is_a_usage_error_not_an_exception
+    assert_includes usage_error("", "id", "--limit", "-5"), "limit cannot be negative"
+  end
+
+  def test_a_scan_limit_below_one_is_a_usage_error
+    assert_includes usage_error("", "id", "--scan-limit", "0"), "scan-limit must be at least 1"
+  end
+
+  def test_an_empty_sort_is_a_usage_error_not_date_descending
+    assert_includes usage_error("", "id", "--sort", ""), "empty value"
+  end
+
+  def test_limit_zero_returns_no_rows_but_the_true_total
+    with_limit_fixture do
+      rows, err = run_search("id", "--limit", "0", "--stats")
+      assert_empty rows
+      assert_equal 30, stats_of(err)["matches"]
+    end
+  end
+
+  def test_a_blank_fields_list_means_the_default_fields
+    with_limit_fixture(count: 2) do
+      code = nil
+      out, = capture_io { code = S.run(["", "", "--no-align"]) }
+      assert_equal 0, code
+      assert_equal "id,flags,date,time,dir,party,subject", out.lines.first.chomp
+      out, = capture_io { S.run(["", "--fields", "  ", "--no-align"]) }
+      assert_equal "id,flags,date,time,dir,party,subject", out.lines.first.chomp
+    end
+  end
 end

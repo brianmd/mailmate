@@ -24,10 +24,18 @@ class TestMcpContract < Minitest::Test
   # the emate flags the adapter may use are listed here, from `emate mailto
   # --help`.
   EMATE_FLAGS = %w[-f -t -c -b -s --header --send-now].freeze
-  SEND_FLAGS  = (CLI::Send::PARENT_FLAGS.keys + %w[--no-quote] + EMATE_FLAGS).freeze
 
+  # Our own flags are peeled off by the code that really does it
+  # (Send.extract_flags, which raises on a malformed parent flag); whatever
+  # is left goes to emate, where every option-shaped token IS an option, so
+  # each one must be a flag the adapter is allowed to use.
   send_check = lambda do |argv|
-    unknown = argv.select { |a| a.start_with?("-") } - SEND_FLAGS
+    begin
+      rest, = CLI::Send.extract_flags(argv)
+    rescue ArgumentError => e
+      raise OptionParser::InvalidOption, e.message
+    end
+    unknown = rest.grep(Mailmate::MCP::OPTION_LIKE) - EMATE_FLAGS
     raise OptionParser::InvalidOption, unknown.join(" ") unless unknown.empty?
   end
 
@@ -91,7 +99,12 @@ class TestMcpContract < Minitest::Test
     define_method("test_#{name}_runs_its_cli_and_its_argv_parses") do
       mod, parse = PARSERS.fetch(name)
       props.each_key do |prop|
-        samples(name, prop, props[prop]).each do |value|
+        values = samples(name, prop, props[prop])
+        # A string that starts with a dash must reach the CLI as a value,
+        # never as an option. (Properties with validated vocabularies keep
+        # their own samples.)
+        values += ["-dash"] if props[prop][:type] == "string" && !props[prop][:enum] && !SAMPLE_OVERRIDES.dig(name, prop.to_s)
+        values.each do |value|
           args = args_with(name, tool, prop => value)
           assert_empty S.argument_problems(tool, args), "#{name}: the sample for #{prop} must itself be valid"
           seen = capture(name, args)

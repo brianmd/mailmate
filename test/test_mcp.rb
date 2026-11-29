@@ -124,7 +124,7 @@ class TestMCP < Minitest::Test
     S.stub(:run_cli, ->(_m, argv) { seen = argv; { content: [{ type: "text", text: "" }], isError: false } }) do
       S.dispatch("message", "id" => 183_715)
     end
-    assert_equal ["183715"], seen, "ids are typed as strings and often arrive as integers"
+    assert_equal ["--", "183715"], seen, "ids are typed as strings and often arrive as integers"
   end
 
   def test_a_whole_number_float_is_an_integer
@@ -171,7 +171,7 @@ class TestMCP < Minitest::Test
     S.stub(:run_cli, ->(_mod, argv) { captured = argv; { content: [], isError: false } }) do
       S.call_message("id" => "123", "markdown" => true)
     end
-    assert_equal ["123", "--markdown"], captured
+    assert_equal ["--markdown", "--", "123"], captured
   end
 
   def test_call_message_omits_markdown_when_absent
@@ -179,7 +179,7 @@ class TestMCP < Minitest::Test
     S.stub(:run_cli, ->(_mod, argv) { captured = argv; { content: [], isError: false } }) do
       S.call_message("id" => "123")
     end
-    assert_equal ["123"], captured
+    assert_equal ["--", "123"], captured
   end
 
   def test_call_modify_check_inline_maps_to_check_flag
@@ -360,7 +360,7 @@ class TestMcpSearchLimitAndSort < Minitest::Test
                            "scan_limit" => 500, "sort" => "from:desc")
     end
     assert_equal ["--limit", "10", "--limit-by", "date:asc", "--scan-limit", "500",
-                  "--sort", "from:desc", "--stats", "f bob"], seen
+                  "--sort", "from:desc", "--stats", "--", "f bob"], seen
   end
 
   def test_call_search_passes_the_truncation_notice_through_on_success
@@ -381,7 +381,7 @@ class TestMcpSearchLimitAndSort < Minitest::Test
     Mailmate::CLI::Search.stub(:run, ->(argv) { seen = argv; 0 }) do
       S.dispatch("search", "query" => "x", "limit" => 200, "offset" => 1000)
     end
-    assert_equal ["--limit", "200", "--offset", "1000", "--stats", "x"], seen
+    assert_equal ["--limit", "200", "--offset", "1000", "--stats", "--", "x"], seen
   end
 
   # Until 2.2.2 a CSV search also sent structuredContent holding only the
@@ -406,7 +406,7 @@ class TestMcpSearchLimitAndSort < Minitest::Test
     doc = { "schema" => 1, "stats" => { "matches" => 1 }, "fields" => ["id"], "rows" => [{ "id" => "7" }], "notices" => [] }
     fake = ->(argv) { seen = argv; puts JSON.generate(doc); 0 }
     res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "json") }
-    assert_equal ["--format", "json", "x"], seen, "the document carries the stats, so no --stats"
+    assert_equal ["--format", "json", "--", "x"], seen, "the document carries the stats, so no --stats"
     assert_equal doc, res[:structuredContent]
     assert_equal doc, JSON.parse(res[:content].first[:text]), "the text is the same object"
   end
@@ -430,5 +430,162 @@ class TestMcpSearchLimitAndSort < Minitest::Test
     fake = ->(_argv) { puts "not json"; 0 }
     res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "json") }
     refute res.key?(:structuredContent), "the text still answers; nothing would be lost"
+  end
+end
+
+# A value a caller supplies must never be read as an option, by our own
+# CLIs or by emate. Each case here ran, and did the wrong thing, before 2.3.0.
+class TestMcpValuesAreNotOptions < Minitest::Test
+  S   = Mailmate::MCP
+  CLI = Mailmate::CLI
+
+  OK = { content: [{ type: "text", text: "" }], isError: false }.freeze
+
+  # The argv a call hands its CLI, or nil when the call is refused first.
+  def argv_of(name, args)
+    seen = nil
+    S.stub(:run_cli, ->(_mod, argv) { seen = argv; OK }) { @result = S.dispatch(name, args) }
+    seen
+  end
+
+  def test_search_with_fields_and_no_query_runs_the_default_query_not_all_mail
+    assert_equal ["--stats", "--fields", "+tags"], argv_of("search", "fields" => "+tags")
+  end
+
+  def test_a_query_that_starts_with_a_dash_is_a_query
+    argv = argv_of("search", "query" => "-is:unread")
+    assert_equal ["--stats", "--", "-is:unread"], argv
+    opts = {}
+    rest = CLI::Search.build_parser(opts).parse!(argv.dup)
+    assert_equal ["-is:unread"], rest, "the real parser must leave it as the search string"
+    refute opts[:all]
+  end
+
+  def test_a_query_that_is_a_real_flag_is_still_a_query
+    argv = argv_of("search", "query" => "--all", "fields" => "id")
+    opts = {}
+    assert_equal ["--all"], CLI::Search.build_parser(opts).parse!(argv.dup)
+    refute opts[:all], "a query of --all used to switch --all on and search for the fields string"
+  end
+
+  def test_ids_follow_the_separator_in_every_tool
+    id = "-dash@example.com"
+    assert_equal ["--raw", "--", id], argv_of("message", "id" => id, "raw" => true)
+    assert_equal ["--resolve", "--", id], argv_of("resolve_id", "id" => id)
+    assert_equal ["--print", "--", id], argv_of("open", "id" => id, "print_only" => true)
+    assert_equal ["--dry-run", "--", id, "tag", "-odd"],
+                 argv_of("modify", "id" => id, "actions" => ["tag", "-odd"], "dry_run" => true)
+  end
+
+  # ---- send / draft ----
+
+  def refused(name, args)
+    assert_nil argv_of(name, { "to" => "x@example.com", "body" => "b" }.merge(args)),
+               "#{name}(#{args.inspect}) must be refused before emate runs"
+    assert @result[:isError]
+    @result[:content].first[:text]
+  end
+
+  def test_an_attachment_cannot_smuggle_a_send_switch_into_draft
+    text = refused("draft", "attachments" => ["--send-now=true"])
+    assert_includes text, 'attachment "--send-now=true" must be an absolute path'
+    refused("send", "attachments" => ["--send-now"])
+  end
+
+  def test_option_shaped_compose_values_are_refused
+    %w[from to cc bcc subject].each do |key|
+      assert_includes refused("draft", key => "--send-now=true"), "#{key.inspect} starts with \"-\""
+      refused("send", key => "-x")
+    end
+  end
+
+  def test_dash_led_text_that_is_not_option_shaped_is_allowed
+    ["- agenda for Monday", "-5% off this week", "Re: -- signature --"].each do |subject|
+      argv = argv_of("draft", "to" => "x@example.com", "body" => "b", "subject" => subject)
+      assert_equal ["-t", "x@example.com", "-s", subject], argv
+    end
+  end
+
+  def test_only_one_parent_may_be_given
+    text = refused("send", "reply_to" => "111", "forward" => "222")
+    assert_includes text, "pass only one of forward, reply_all_to, reply_to (got forward and reply_to)"
+  end
+
+  def test_a_blank_recipient_is_no_recipient
+    assert_includes refused("draft", "to" => "  "), "no recipient"
+    assert_includes refused("draft", "to" => "", "forward" => "42"), "no recipient"
+  end
+
+  # ---- validator edges ----
+
+  def problems(name, args) = S.argument_problems(S::TOOLS.find { _1[:name] == name }, args)
+
+  def test_a_float_is_not_accepted_where_a_string_is_expected
+    assert_equal ['"id" must be a string, got number 4.0'], problems("message", "id" => 4.0)
+    assert_empty problems("message", "id" => 4)
+  end
+
+  def test_minimums_are_enforced
+    assert_equal ['"limit" must be at least 0, got -5', '"scan_limit" must be at least 1, got 0'],
+                 problems("search", "limit" => -5, "scan_limit" => 0)
+    assert_empty problems("search", "limit" => 0, "offset" => 0, "scan_limit" => 1)
+  end
+
+  def test_a_number_json_cannot_write_still_gets_a_readable_message
+    assert_equal ['"limit" must be an integer, got number Infinity'], problems("search", "limit" => Float::INFINITY)
+  end
+end
+
+# Whatever a tool prints, and whatever a client sends, the transport stays
+# valid JSON and the server stays up.
+class TestMcpEncodingAndTransport < Minitest::Test
+  S = Mailmate::MCP
+
+  def serve(*lines)
+    out = StringIO.new
+    input = lines.map { _1.is_a?(String) ? _1 : JSON.generate(_1) }.join("\n") + "\n"
+    S.run(stdin: StringIO.new(input.b), stdout: out)
+    out.string.lines.map { JSON.parse(_1) }
+  end
+
+  def test_binary_tool_output_becomes_valid_utf8
+    fake = ->(_argv) { $stdout.binmode; $stdout.write("caf\xE9 and caf\xC3\xA9".b); 0 }
+    res = Mailmate::CLI::Message.stub(:run, fake) { S.dispatch("message", "id" => "1", "raw" => true) }
+    text = res[:content].first[:text]
+    assert text.valid_encoding?
+    assert_equal Encoding::UTF_8, text.encoding
+    assert_equal "caf� and café", text, "valid UTF-8 passes through; a stray byte becomes U+FFFD"
+    JSON.generate(res) # must not raise
+  end
+
+  def test_a_request_with_invalid_utf8_gets_a_reply_and_the_server_goes_on
+    bad = %({"jsonrpc":"2.0","id":"\xE9","method":"ping"}).b
+    res = serve(bad, { jsonrpc: "2.0", id: 2, method: "ping" })
+    assert_equal ["�", 2], res.map { _1["id"] }
+  end
+
+  def test_a_tool_call_without_an_id_is_a_notification_never_run_never_answered
+    ran = false
+    res = S.stub(:dispatch, ->(*) { ran = true; {} }) do
+      serve({ jsonrpc: "2.0", method: "tools/call", params: { name: "list_tags" } },
+            { jsonrpc: "2.0", id: 1, method: "ping" })
+    end
+    refute ran
+    assert_equal [1], res.map { _1["id"] }
+  end
+
+  def test_an_object_without_a_method_is_an_invalid_request
+    res = serve("{}", { jsonrpc: "2.0", id: 1, method: "ping" })
+    assert_equal(-32600, res.first.dig("error", "code"))
+    assert_equal 1, res.last["id"]
+  end
+
+  def test_a_client_asking_for_2025_03_26_is_offered_the_older_version_it_also_speaks
+    # 2025-03-26 obliges servers to accept batches, which this one rejects.
+    offer = ->(v) { serve({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v } }).first.dig("result", "protocolVersion") }
+    assert_equal "2024-11-05", offer.("2025-03-26")
+    assert_equal "2025-06-18", offer.("2025-08-01"), "the newest supported version not newer than the request"
+    assert_equal "2025-11-25", offer.("2026-07-28")
+    assert_equal "2025-11-25", offer.("2020-01-01"), "older than everything: the newest"
   end
 end

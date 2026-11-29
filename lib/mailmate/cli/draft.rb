@@ -25,7 +25,11 @@ module Mailmate
       # Returns the exit status. Refuses `--send-now` (exit 2); otherwise
       # delegates verbatim to `Mailmate::CLI::Send`.
       def run(argv)
-        if argv.include?("--send-now")
+        # emate (CLI11) also takes the `--send-now=VALUE` spelling, and reads
+        # an option-shaped token as an option wherever it sits, so the check
+        # is on every token and on both spellings. An exact-string match
+        # here let `--send-now=true` through.
+        if argv.any? { |arg| arg.to_s.match?(/\A--send-now(\z|=)/) }
           warn "mm-draft: refusing --send-now — mm-draft only ever creates drafts. Use mm-send to send."
           return 2
         end

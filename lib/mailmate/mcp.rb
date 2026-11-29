@@ -16,12 +16,15 @@ require "mailmate/cli/tags"
 
 module Mailmate
   # Stdio MCP server (JSON-RPC 2.0, line-delimited). Exposes the gem's CLIs —
-  # search, message, modify, send, draft — plus a resolve_id helper that round-trips
-  # between local eml-id, RFC Message-ID, and the cross-machine message:// URL.
+  # search, message, modify, verify, send, draft, open, list_mailboxes,
+  # list_tags, and resolve_id (`mmmessage --resolve`, which round-trips between
+  # local eml-id, RFC Message-ID, and the cross-machine message:// URL).
   #
   # In-process: each tool call runs the corresponding `Mailmate::CLI::*.run`
   # method with a synthesized argv, capturing stdout/stderr from the existing
-  # CLI rather than re-implementing each command.
+  # CLI rather than re-implementing each command. Every tool does; keep it so,
+  # because test/test_mcp_contract.rb relies on it. What a result looks like
+  # is docs/MCP results.md.
   module MCP
     extend self
 

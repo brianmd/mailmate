@@ -433,7 +433,9 @@ module Mailmate
           write(stdout, jsonrpc_error(id, -32602, "Unknown tool: #{params["name"].inspect}"))
           return
         end
-        args = params["arguments"].is_a?(Hash) ? params["arguments"] : {}
+        # Omitted (or null) arguments mean none; anything else that is not
+        # an object is rejected by dispatch's argument check.
+        args = params["arguments"].nil? ? {} : params["arguments"]
         write(stdout, jsonrpc_result(id, dispatch(params["name"], args)))
       when "ping"
         write(stdout, jsonrpc_result(id, {}))
@@ -448,6 +450,12 @@ module Mailmate
     end
 
     def dispatch(name, args)
+      if (tool = TOOLS.find { _1[:name] == name })
+        problems = argument_problems(tool, args)
+        return invalid_arguments(tool, problems) unless problems.empty?
+        # null means "not given", for every tool and every argument.
+        args = args.compact
+      end
       case name
       when "search"         then call_search(args)
       when "message"        then call_message(args)
@@ -469,6 +477,102 @@ module Mailmate
       # keep the loop alive. SystemExit isn't a StandardError, so it needs
       # its own clause.
       text_error("Tool '#{name}' called exit(#{e.status}) — treated as failure, server still running.")
+    end
+
+    # ---- argument validation ----------------------------------------------
+    #
+    # Every call is checked against the tool's own inputSchema before any
+    # handler runs, so the schema is the contract and not a suggestion.
+    # Without this the handlers read the keys they know and ignore the rest:
+    # a misspelled `limt: 5` ran an unlimited search, `headers_only: "false"`
+    # (a string, so truthy) turned the flag ON, and `limit: "ten"` became
+    # `--limit 0`, each without a word. A rejected call is a result with
+    # isError (2025-11-25: input validation errors are tool execution
+    # errors, so the model sees the message and can correct the call).
+    #
+    # Covers what these schemas use: required, additionalProperties: false,
+    # type, enum, and array items. Two deliberate leniencies, both lossless:
+    # null means "not given", and a number is accepted where a string is
+    # expected (ids are schema-typed as strings and often arrive as
+    # integers).
+
+    # Returns a list of problem strings; empty when the arguments are valid.
+    def argument_problems(tool, args)
+      return ["arguments must be an object, got #{json_type(args)}"] unless args.is_a?(Hash)
+
+      schema = tool[:inputSchema]
+      props  = (schema[:properties] || {}).transform_keys(&:to_s)
+      given  = args.reject { |_, v| v.nil? }
+      problems = []
+
+      Array(schema[:required]).map(&:to_s).each do |key|
+        problems << "missing required argument #{key.inspect}" unless given.key?(key)
+      end
+      given.each do |key, value|
+        if (prop = props[key.to_s])
+          problem = value_problem(prop, value)
+          problems << "#{key.to_s.inspect} #{problem}" if problem
+        elsif schema[:additionalProperties] == false
+          hint = closest_name(key.to_s, props.keys)
+          problems << "unknown argument #{key.to_s.inspect}#{hint && " (did you mean #{hint.inspect}?)"}"
+        end
+      end
+      problems
+    end
+
+    # nil when `value` satisfies `schema`, else what is wrong with it.
+    def value_problem(schema, value)
+      ok =
+        case schema[:type]
+        when "string"  then value.is_a?(String) || value.is_a?(Numeric)
+        when "boolean" then value == true || value == false
+        when "integer" then value.is_a?(Integer) || (value.is_a?(Float) && value.finite? && value == value.floor)
+        when "number"  then value.is_a?(Numeric)
+        when "array"   then value.is_a?(Array)
+        when "object"  then value.is_a?(Hash)
+        else true
+        end
+      return "must be #{schema[:type] == "string" ? "a string" : article(schema[:type])}, got #{json_type(value)} #{JSON.generate(value)[0, 60]}" unless ok
+
+      if schema[:enum] && !schema[:enum].include?(value)
+        return "must be one of #{schema[:enum].join(", ")}, got #{JSON.generate(value)[0, 60]}"
+      end
+      if schema[:type] == "array" && schema[:items]
+        value.each_with_index do |item, i|
+          problem = value_problem(schema[:items], item)
+          return "item #{i} #{problem}" if problem
+        end
+      end
+      nil
+    end
+
+    def article(type) = "#{%w[integer array object].include?(type) ? "an" : "a"} #{type}"
+
+    def json_type(value)
+      case value
+      when nil         then "null"
+      when true, false then "boolean"
+      when Integer     then "integer"
+      when Numeric     then "number"
+      when String      then "string"
+      when Array       then "array"
+      when Hash        then "object"
+      else value.class.name
+      end
+    end
+
+    # The valid name a misspelling most likely meant, or nil. did_you_mean
+    # ships with Ruby; if a stripped-down runtime lacks it, skip the hint.
+    def closest_name(name, candidates)
+      return nil unless defined?(DidYouMean::SpellChecker)
+      DidYouMean::SpellChecker.new(dictionary: candidates).correct(name).first
+    end
+
+    def invalid_arguments(tool, problems)
+      valid = (tool[:inputSchema][:properties] || {}).keys
+      text_error("Invalid arguments for #{tool[:name]}; nothing was run.\n" \
+                 "#{problems.map { "- #{_1}" }.join("\n")}\n" \
+                 "Valid arguments: #{valid.empty? ? "(none)" : valid.join(", ")}")
     end
 
     # ---- tool handlers ----------------------------------------------------

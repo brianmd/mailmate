@@ -57,6 +57,85 @@ class TestMCP < Minitest::Test
     assert_equal 2, res.last["id"]
   end
 
+  # ---- argument validation ----
+  #
+  # Each case below used to run, silently doing something other than what
+  # was asked. The generic per-tool, per-property coverage is in
+  # test_mcp_contract.rb; these pin the behavior and the wording.
+
+  def rejected(name, args)
+    ran = false
+    res = S.stub(:run_cli, ->(*) { ran = true; { content: [{ type: "text", text: "" }], isError: false } }) do
+      S.dispatch(name, args)
+    end
+    refute ran, "#{name}(#{args.inspect}) must be rejected before any CLI runs"
+    assert res[:isError], "a rejected call is a tool error the model can read and correct"
+    refute res.key?(:structuredContent)
+    res[:content].first[:text]
+  end
+
+  def test_a_misspelled_argument_is_rejected_with_a_suggestion
+    text = rejected("search", "query" => "x", "limt" => 5)
+    assert_includes text, 'unknown argument "limt" (did you mean "limit"?)'
+    assert_includes text, "Valid arguments: query, fields, mailbox, limit"
+  end
+
+  def test_a_string_where_a_boolean_belongs_is_rejected_not_read_as_true
+    assert_includes rejected("search", "headers_only" => "false"), '"headers_only" must be a boolean, got string "false"'
+  end
+
+  def test_a_string_where_an_integer_belongs_is_rejected_not_read_as_zero
+    assert_includes rejected("search", "limit" => "ten"), '"limit" must be an integer, got string "ten"'
+  end
+
+  def test_a_value_outside_the_enum_is_rejected
+    assert_includes rejected("search", "format" => "xml"), '"format" must be one of csv, json, yaml'
+  end
+
+  def test_a_missing_required_argument_is_rejected
+    assert_includes rejected("message", {}), 'missing required argument "id"'
+  end
+
+  def test_array_items_are_checked
+    assert_includes rejected("modify", "id" => "1", "actions" => ["read", { "x" => 1 }]),
+                    '"actions" item 1 must be a string, got object'
+  end
+
+  def test_arguments_that_are_not_an_object_are_rejected
+    assert_includes rejected("search", ["x"]), "arguments must be an object, got array"
+  end
+
+  def test_every_problem_is_reported_at_once
+    text = rejected("search", "limt" => 5, "limit" => "x", "format" => "xml")
+    assert_equal 3, text.lines.count { _1.start_with?("- ") }
+  end
+
+  def test_null_means_not_given
+    seen = nil
+    S.stub(:run_cli, ->(_m, argv) { seen = argv; { content: [{ type: "text", text: "" }], isError: false } }) do
+      S.dispatch("search", "query" => nil, "mailbox" => nil, "limit" => 5)
+    end
+    assert_equal ["--limit", "5", "--stats"], seen, "a null query is the default search, not an unfiltered one"
+    assert_includes rejected("message", "id" => nil), 'missing required argument "id"'
+  end
+
+  def test_a_number_is_accepted_where_a_string_is_expected
+    seen = nil
+    S.stub(:run_cli, ->(_m, argv) { seen = argv; { content: [{ type: "text", text: "" }], isError: false } }) do
+      S.dispatch("message", "id" => 183_715)
+    end
+    assert_equal ["183715"], seen, "ids are typed as strings and often arrive as integers"
+  end
+
+  def test_a_whole_number_float_is_an_integer
+    seen = nil
+    S.stub(:run_cli, ->(_m, argv) { seen = argv; { content: [{ type: "text", text: "" }], isError: false } }) do
+      S.dispatch("search", "limit" => 3.0)
+    end
+    assert_equal ["--limit", "3", "--stats"], seen
+    assert_includes rejected("search", "limit" => 3.5), '"limit" must be an integer'
+  end
+
   # ---- dispatch resilience ----
 
   def test_dispatch_unknown_tool_is_an_error_not_a_raise
@@ -78,7 +157,7 @@ class TestMCP < Minitest::Test
     # contained — SystemExit isn't a StandardError, so this is the clause that
     # keeps the persistent server alive.
     S.stub(:call_message, ->(_a) { exit 3 }) do
-      res = S.dispatch("message", {})
+      res = S.dispatch("message", { "id" => "1" })
       assert res[:isError]
       assert_match(/exit\(3\)/, res[:content].first[:text])
       assert_match(/server still running/, res[:content].first[:text])

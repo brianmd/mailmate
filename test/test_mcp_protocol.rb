@@ -51,6 +51,7 @@ class TestMcpProtocol < Minitest::Test
     "mailboxes"  => ["list_mailboxes", {}],
     "tags"       => ["list_tags", {}],
     "unknown"    => ["no_such_tool", {}],
+    "misspelled" => ["search", { "query" => "", "limt" => 1 }],
   }.freeze
 
   # Starts the server once, sends initialize, tools/list and every CALL,
@@ -153,5 +154,8 @@ class TestMcpProtocol < Minitest::Test
     assert_includes text_of(results["mailboxes"]), "INBOX"
     refute results["tags"]["isError"], text_of(results["tags"])
     assert_equal(-32602, results["unknown"].dig("error", "code"), "an unknown tool is a protocol error (2025-11-25)")
+    bad = results["misspelled"]
+    assert bad["isError"], "a bad argument is a tool error the model can read (2025-11-25), not a protocol error"
+    assert_includes text_of(bad), 'unknown argument "limt" (did you mean "limit"?)'
   end
 end

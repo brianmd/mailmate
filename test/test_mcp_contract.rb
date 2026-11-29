@@ -52,6 +52,13 @@ class TestMcpContract < Minitest::Test
     "modify" => { "actions" => [["read"], ["flag"]] },
   }.freeze
 
+  # A value of the wrong JSON type for each schema type. (A number is
+  # deliberately accepted for a string, so a string's wrong type is a boolean.)
+  WRONG_TYPE = {
+    "string" => true, "boolean" => "true", "integer" => "3", "number" => "2.5",
+    "array" => "not-an-array", "object" => "not-an-object",
+  }.freeze
+
   # Properties that only take effect alongside another one.
   CONTEXT = {
     "send"  => { "quote" => { "reply_to" => "42" } },
@@ -66,11 +73,28 @@ class TestMcpContract < Minitest::Test
     name = tool[:name]
     props = tool[:inputSchema][:properties] || {}
 
+    # 3. the schema is ENFORCED: an unknown key, a missing required key and a
+    #    wrong-typed value are each rejected before the CLI runs.
+    define_method("test_#{name}_rejects_arguments_its_schema_does_not_allow") do
+      valid = args_with(name, tool, {})
+      assert_nil capture(name, valid.merge("no_such_argument" => 1)), "#{name}: an unknown key must be rejected"
+      Array(tool[:inputSchema][:required]).each do |req|
+        assert_nil capture(name, valid.reject { |k, _| k == req.to_s }), "#{name}: missing #{req} must be rejected"
+      end
+      props.each do |prop, schema|
+        wrong = WRONG_TYPE.fetch(schema[:type])
+        assert_nil capture(name, valid.merge(prop.to_s => wrong)),
+                   "#{name}: #{prop} (#{schema[:type]}) must reject #{wrong.inspect}"
+      end
+    end
+
     define_method("test_#{name}_runs_its_cli_and_its_argv_parses") do
       mod, parse = PARSERS.fetch(name)
       props.each_key do |prop|
         samples(name, prop, props[prop]).each do |value|
-          seen = capture(name, args_with(name, tool, prop => value))
+          args = args_with(name, tool, prop => value)
+          assert_empty S.argument_problems(tool, args), "#{name}: the sample for #{prop} must itself be valid"
+          seen = capture(name, args)
           next if seen.nil? # refused before reaching the CLI (e.g. no recipient)
 
           assert_equal mod, seen[:mod], "#{name} must run #{mod}"

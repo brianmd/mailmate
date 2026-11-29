@@ -37,6 +37,14 @@ That is what happened from 2.1.0 to 2.2.2. A CSV `search` also sent `structuredC
 - `test/test_mcp_contract.rb` checks, for every tool and every input property, that the property changes what reaches the CLI and that the CLI's own parser accepts the arguments built. Because every tool runs its CLI in-process, the CLI tests then cover the behavior behind each tool.
 - `test/test_mcp.rb` holds the specific mappings, such as which `search` format sends `structuredContent`.
 
+## Arguments are checked against the schema
+
+Every call is checked against the tool's own `inputSchema` before anything runs (`argument_problems` in `lib/mailmate/mcp.rb`). An unknown argument, a missing required one, a value of the wrong type, or a value outside an `enum` is rejected with a result marked `isError` that lists every problem, suggests the nearest valid name for a misspelling, and lists the valid arguments. It is a tool error and not a protocol error, so the model sees the message and can correct the call, as 2025-11-25 asks.
+
+Before 2.3.0 the handlers read the keys they knew and ignored the rest. A misspelled `limt: 5` ran an unlimited search, `headers_only: "false"` turned the flag on because a non-empty string is truthy, and `limit: "ten"` became `--limit 0`, each without a word.
+
+Two leniencies are deliberate, and both are lossless. `null` means "not given", for every argument. A number is accepted where a string is expected, because ids are typed as strings and often arrive as integers.
+
 ## Protocol versions
 
 `initialize` echoes the client's requested version when the server supports it, and otherwise offers the newest it supports. That is the 2025-11-25 lifecycle rule. The supported list is `SUPPORTED_PROTOCOL_VERSIONS` in `lib/mailmate/mcp.rb`: 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. The server behaves the same under all four. The newer fields it sends, `structuredContent` and tool `title` from 2025-06-18 and tool annotations from 2025-03-26, are extra fields that an older client ignores. Before 2.3.0 the server answered 2024-11-05 to every client while already sending those fields.

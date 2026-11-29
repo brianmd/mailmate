@@ -24,6 +24,14 @@ module Mailmate
       via_index(eml_id) || via_glob(eml_id)
     end
 
+    # The account/mailbox path a message lives in, e.g.
+    # "acct/INBOX.mailbox": the path below the IMAP root, minus the
+    # trailing "/Messages/<id>.eml". The one derivation behind mmsearch's
+    # `mailbox` column, mmmessage's header block and `mmmessage --resolve`.
+    def self.mailbox_for(path)
+      path.sub("#{Mailmate.config.imap_root}/", "").sub(%r{/Messages/[^/]+\.eml\z}, "")
+    end
+
     # Reverse-lookup: given an RFC Message-ID (with or without angle brackets),
     # return the local eml-id (integer) or nil. Backed by a value→id map built
     # once per index snapshot (one O(n) pass, then O(1) lookups) — the map is

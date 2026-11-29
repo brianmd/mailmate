@@ -178,6 +178,38 @@ class TestCliMessage < Minitest::Test
     end
   end
 
+  # ---- run: --resolve ----
+
+  def test_run_resolve_prints_every_identifier_as_json
+    Dir.mktmpdir do |dir|
+      inbox = File.join(dir, "Messages.noindex", "IMAP", "acct.imap", "INBOX.mailbox", "Messages")
+      FileUtils.mkdir_p(inbox)
+      File.write(File.join(inbox, "7.eml"), "From: a@b\nSubject: x\nMessage-ID: <m7@example.com>\n\nBody\n")
+      with_config(env: { "MAILMATE_APP_SUPPORT_DIR" => dir }) do
+        Mailmate::IndexReader.reset!
+        out, code = capture_stdout_with_code { M.run(["7", "--resolve"]) }
+        assert_equal 0, code
+        assert_equal({ "eml_id" => 7, "message_id" => "m7@example.com",
+                       "message_url" => "message://%3Cm7@example.com%3E",
+                       "mid_url" => "mid:%3Cm7@example.com%3E",
+                       "path" => File.join(inbox, "7.eml"),
+                       "mailbox" => "acct.imap/INBOX.mailbox" }, JSON.parse(out))
+      end
+    end
+  end
+
+  def test_run_resolve_of_a_missing_message_is_exit_1
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "Messages.noindex", "IMAP"))
+      with_config(env: { "MAILMATE_APP_SUPPORT_DIR" => dir }) do
+        Mailmate::IndexReader.reset!
+        code = nil
+        capture_warn { code = M.run(["99", "--resolve"]) }
+        assert_equal 1, code
+      end
+    end
+  end
+
   # ---- user_tags ----
 
   def test_user_tags_drops_system_flags

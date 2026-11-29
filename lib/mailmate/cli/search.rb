@@ -1482,7 +1482,7 @@ module Mailmate
         case field
         when "id"         then eml_id
         when "path"       then path
-        when "mailbox"    then path.sub("#{Mailmate.config.imap_root}/", "").sub(%r{/Messages/[^/]+\.eml\z}, "")
+        when "mailbox"    then Mailmate::EmlLookup.mailbox_for(path)
         when "date"
           t = message_time(eml_id, mail)
           Mailmate.localize(t)&.strftime("%Y-%m-%d")

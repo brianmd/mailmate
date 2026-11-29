@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
 require "optparse"
+require "json"
+require "mailmate/eml_lookup"
+require "mailmate/header_reader"
+require "mailmate/mid_url"
 # `mail` is required lazily inside run() — the --raw and --mailmate paths
 # never parse the message, so they shouldn't pay ~50 ms loading the gem.
 
@@ -35,6 +39,8 @@ module Mailmate
           return 1
         end
 
+        return print_identifiers(eml_id, path) if opts[:resolve]
+
         if opts[:mailmate]
           require_relative "open"
           # Hand off to mmopen — same id resolution already done, but Open re-resolves
@@ -56,9 +62,9 @@ module Mailmate
       end
 
       def parse_options(argv)
-        opts = { raw: false, text_only: false, mailmate: false, markdown: false }
+        opts = { raw: false, text_only: false, mailmate: false, markdown: false, resolve: false }
         OptionParser.new do |o|
-          o.banner = "Usage: mmmessage <id> [--raw|--text-only|--mailmate|--markdown]"
+          o.banner = "Usage: mmmessage <id> [--raw|--text-only|--mailmate|--markdown|--resolve]"
           o.separator ""
           o.separator "<id> can be a local eml-id (e.g. 183715), an RFC Message-ID"
           o.separator "(with or without angle brackets, e.g. <abc@example.com>), or"
@@ -68,23 +74,37 @@ module Mailmate
           o.on("--text-only", "Output decoded body only (no headers block)") { opts[:text_only] = true }
           o.on("--mailmate", "Open in MailMate's UI instead of printing (alias for `mmopen <id>`)") { opts[:mailmate] = true }
           o.on("--markdown", "Render HTML body as clean markdown (no-op for plain-text messages)") { opts[:markdown] = true }
+          o.on("--resolve", "Print the message's identifiers as JSON instead: eml_id, message_id, message_url (portable), mid_url (drives MailMate locally), path, mailbox") { opts[:resolve] = true }
         end.parse!(argv)
         opts
       end
 
+      # `--resolve`: every identifier for one message, as one JSON object.
+      # The MCP `resolve_id` tool is this, verbatim.
+      def print_identifiers(eml_id, path)
+        message_id = Mailmate::HeaderReader.message_id(path)
+        $stdout.puts JSON.pretty_generate(
+          eml_id:      eml_id,
+          message_id:  message_id,
+          message_url: message_id ? Mailmate::MidUrl.message_url_for(message_id) : nil,
+          mid_url:     message_id ? Mailmate::MidUrl.for(message_id) : nil,
+          path:        path,
+          mailbox:     Mailmate::EmlLookup.mailbox_for(path),
+        )
+        0
+      end
+
       def usage_error(msg)
         warn "mmmessage: #{msg}"
-        warn "Usage: mmmessage <id> [--raw|--text-only|--mailmate|--markdown]"
+        warn "Usage: mmmessage <id> [--raw|--text-only|--mailmate|--markdown|--resolve]"
         warn "  <id> is either an eml-id (digits) or an RFC Message-ID."
         2
       end
 
       def print_headers(mail, eml_id, path)
-        imap_root = Mailmate.config.imap_root
-        mailbox = path.sub("#{imap_root}/", "").sub(%r{/Messages/[^/]+\.eml\z}, "")
         $stdout.puts "eml-id:     #{eml_id}"
         $stdout.puts "path:       #{path}"
-        $stdout.puts "mailbox:    #{mailbox}"
+        $stdout.puts "mailbox:    #{Mailmate::EmlLookup.mailbox_for(path)}"
         $stdout.puts "from:       #{Array(mail.from).join(", ")}" if mail.from
         $stdout.puts "to:         #{Array(mail.to).join(", ")}"   if mail.to
         $stdout.puts "cc:         #{Array(mail.cc).join(", ")}"   if mail.cc

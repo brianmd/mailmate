@@ -13,9 +13,6 @@ require "mailmate/cli/draft"
 require "mailmate/cli/open"
 require "mailmate/cli/mailboxes"
 require "mailmate/cli/tags"
-require "mailmate/eml_lookup"
-require "mailmate/header_reader"
-require "mailmate/mid_url"
 
 module Mailmate
   # Stdio MCP server (JSON-RPC 2.0, line-delimited). Exposes the gem's CLIs —
@@ -593,26 +590,10 @@ module Mailmate
       run_cli(Mailmate::CLI::Tags, argv)
     end
 
+    # `mmmessage --resolve`, verbatim. Its answer is always JSON, so it
+    # follows the JSON half of the result rule (see attach_structured_content!).
     def call_resolve(args)
-      eml_id = Mailmate::EmlLookup.resolve_id(args["id"].to_s)
-      return text_error("Not found: #{args["id"].inspect}") if eml_id.nil? || eml_id.zero?
-
-      path = Mailmate::EmlLookup.path_for(eml_id)
-      return text_error("Not found: #{eml_id}.eml") unless path
-
-      message_id = Mailmate::HeaderReader.message_id(path)
-      mailbox    = path.sub("#{Mailmate.config.imap_root}/", "")
-                       .sub(%r{/Messages/[^/]+\.eml\z}, "")
-
-      payload = {
-        eml_id:      eml_id,
-        message_id:  message_id,
-        message_url: message_id ? Mailmate::MidUrl.message_url_for(message_id) : nil,
-        mid_url:     message_id ? Mailmate::MidUrl.for(message_id) : nil,
-        path:        path,
-        mailbox:     mailbox,
-      }
-      { content: [{ type: "text", text: JSON.pretty_generate(payload) }] }
+      attach_structured_content!(run_cli(Mailmate::CLI::Message, [args["id"].to_s, "--resolve"]))
     end
 
     # ---- protocol helpers -------------------------------------------------

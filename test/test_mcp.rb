@@ -261,21 +261,51 @@ class TestMcpSearchLimitAndSort < Minitest::Test
     assert_equal ["--limit", "200", "--offset", "1000", "--stats", "x"], seen
   end
 
-  def test_call_search_surfaces_the_stats_line_as_structured_content
+  # Until 2.2.2 a CSV search also sent structuredContent holding only the
+  # stats. Claude Code and Claude Desktop show structuredContent INSTEAD of
+  # the text, so they saw the match count and no rows (reported in
+  # brianmd/mailmate#2). CSV is text, so it sends none.
+  def test_csv_search_sends_no_structured_content_and_keeps_stats_in_the_text
     fake = lambda do |_argv|
-      warn 'stats: {"schema":1,"matches":321,"returned":3,"scan_capped":false}'
+      warn 'stats: {"schema":1,"matches":321,"returned":1,"scan_capped":false}'
       puts "id\n1"
       0
     end
     res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x") }
-    assert_equal 321, res[:structuredContent][:stats]["matches"]
-    assert_includes res[:content].first[:text], "stats: {", "the line stays readable in the text too"
+    refute res.key?(:structuredContent)
+    text = res[:content].first[:text]
+    assert_includes text, "id\n1"
+    assert_includes text, '"matches":321'
   end
 
-  def test_call_search_leaves_a_malformed_stats_line_as_text
-    fake = ->(_argv) { warn "stats: {not json"; puts "id\n1"; 0 }
-    res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x") }
+  def test_json_search_asks_for_the_document_and_returns_it_as_both_text_and_structured_content
+    seen = nil
+    doc = { "schema" => 1, "stats" => { "matches" => 1 }, "fields" => ["id"], "rows" => [{ "id" => "7" }], "notices" => [] }
+    fake = ->(argv) { seen = argv; puts JSON.generate(doc); 0 }
+    res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "json") }
+    assert_equal ["--format", "json", "x"], seen, "the document carries the stats, so no --stats"
+    assert_equal doc, res[:structuredContent]
+    assert_equal doc, JSON.parse(res[:content].first[:text]), "the text is the same object"
+  end
+
+  def test_yaml_search_is_text_only
+    fake = ->(_argv) { puts "schema: 1\nrows: []"; 0 }
+    res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "yaml") }
     refute res.key?(:structuredContent)
-    assert_includes res[:content].first[:text], "stats: {not json"
+    assert_includes res[:content].first[:text], "schema: 1"
+  end
+
+  def test_json_search_failure_sends_no_structured_content
+    fake = ->(_argv) { warn "Unknown field(s): bogus"; 2 }
+    res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "json") }
+    assert res[:isError]
+    refute res.key?(:structuredContent)
+    assert_includes res[:content].first[:text], "Unknown field(s): bogus"
+  end
+
+  def test_json_search_whose_text_is_not_a_json_object_sends_no_structured_content
+    fake = ->(_argv) { puts "not json"; 0 }
+    res = Mailmate::CLI::Search.stub(:run, fake) { S.dispatch("search", "query" => "x", "format" => "json") }
+    refute res.key?(:structuredContent), "the text still answers; nothing would be lost"
   end
 end

@@ -87,7 +87,8 @@ module Mailmate
         annotations: { title: "Search mail", readOnlyHint: true },
         description: <<~DESC.strip,
           Search MailMate's .eml files using MailMate's quicksearch syntax.
-          Returns column-aligned CSV. Same engine as the `mmsearch` CLI.
+          Returns column-aligned CSV by default, or one JSON/YAML document
+          with `format`. Same engine as the `mmsearch` CLI.
 
           The only native key:value specs are the state forms below
           (is:unread, has:attachment). Other familiar foreign tokens
@@ -134,6 +135,12 @@ module Mailmate
             headers_only: { type: "boolean", description: "Skip body matching (much faster on text searches)." },
             sort: { type: "string", description: "Order of the emitted rows: asc|desc|none (by date), or KEY[:asc|desc] for any output field, e.g. from, subject:desc. Ties break newest-first. Default: asc (date)." },
             european: { type: "boolean", description: "Slash dates in the query are day-first (d 9/8/2026 = Aug 9). Default: month-first American." },
+            format: {
+              type: "string", enum: Mailmate::CLI::Search::FORMATS,
+              description: "csv (default): aligned CSV, then the stats line and any notices after [stderr]. " \
+                           "json / yaml: one document {schema, stats, fields, rows: [{field: value}], notices: [...]}. " \
+                           "json also returns that object as structuredContent.",
+            },
           },
           additionalProperties: false,
         },
@@ -438,11 +445,16 @@ module Mailmate
       argv.push("--headers-only")                    if args["headers_only"]
       argv.push("--sort",    args["sort"].to_s)      if args["sort"]
       argv.push("--european")                        if args["european"]
-      # Always ask for the stats line: it carries the true match total and
-      # the truncation facts as one JSON object, first on stderr, in place
-      # of the prose notices. It stays in the text (readable as-is) and is
-      # ALSO surfaced as structuredContent for clients that render it.
-      argv.push("--stats")
+      # CSV (the default) always asks for the stats line: it carries the
+      # true match total and the truncation facts as one JSON object, in
+      # place of the prose notices. json/yaml documents carry the stats
+      # themselves.
+      format = (args["format"] || "csv").to_s
+      if format == "csv"
+        argv.push("--stats")
+      else
+        argv.push("--format", format)
+      end
       # Positionals: search-string then fields. Only include if the caller
       # gave us either — otherwise let the CLI apply its defaults.
       if args.key?("query") || args["fields"]
@@ -450,10 +462,23 @@ module Mailmate
         argv << args["fields"].to_s if args["fields"]
       end
       res = run_cli(Mailmate::CLI::Search, argv)
-      if (m = res[:content].first[:text].match(/^#{Regexp.escape(Mailmate::CLI::Search::STATS_PREFIX)}(\{.*\})$/))
-        stats = (JSON.parse(m[1]) rescue nil)
-        res[:structuredContent] = { stats: stats } if stats
-      end
+      attach_structured_content!(res) if format == "json"
+      res
+    end
+
+    # The rule every tool result follows (docs/MCP results.md): the text is
+    # always the complete answer in the format the caller asked for, and
+    # structuredContent is sent ONLY when that format is JSON, as the very
+    # same object. Clients pick one of the two to show, and which one is
+    # theirs to decide: Claude Code and Claude Desktop show only
+    # structuredContent when it is present, so a structured result that
+    # held less than the text (search's stats-only object, 2.1.0 to 2.2.2)
+    # hid every row from them. Errors carry no structuredContent; clients
+    # show the text of an error result.
+    def attach_structured_content!(res)
+      return res if res[:isError]
+      doc = (JSON.parse(res[:content].first[:text]) rescue nil)
+      res[:structuredContent] = doc if doc.is_a?(Hash)
       res
     end
 

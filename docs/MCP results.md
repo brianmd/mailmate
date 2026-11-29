@@ -37,6 +37,10 @@ That is what happened from 2.1.0 to 2.2.2. A CSV `search` also sent `structuredC
 - `test/test_mcp_contract.rb` checks, for every tool and every input property, that the property changes what reaches the CLI and that the CLI's own parser accepts the arguments built. Because every tool runs its CLI in-process, the CLI tests then cover the behavior behind each tool.
 - `test/test_mcp.rb` holds the specific mappings, such as which `search` format sends `structuredContent`.
 
-## Known gap
+## Protocol versions
 
-The server announces protocol version `2024-11-05`, but `structuredContent` and tool `title` fields first appeared in `2025-06-18`. Clients accept them anyway. Moving the announced version forward is a separate change.
+`initialize` echoes the client's requested version when the server supports it, and otherwise offers the newest it supports. That is the 2025-11-25 lifecycle rule. The supported list is `SUPPORTED_PROTOCOL_VERSIONS` in `lib/mailmate/mcp.rb`: 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. The server behaves the same under all four. The newer fields it sends, `structuredContent` and tool `title` from 2025-06-18 and tool annotations from 2025-03-26, are extra fields that an older client ignores. Before 2.3.0 the server answered 2024-11-05 to every client while already sending those fields.
+
+Two 2025-11-25 rules apply directly. An unknown tool is a JSON-RPC error (`-32602`), while a tool that ran and failed is a result with `isError`. And JSON-RPC batches, removed in 2025-06-18, get an `Invalid Request` error (`-32600`). Before 2.3.0 a batch, or any line that was not a JSON object, crashed the server.
+
+The 2026-07-28 revision is not supported. It drops the `initialize` handshake: each request carries its own version, servers must implement `server/discover`, and every result carries `resultType`. Clients still open with `initialize` (Claude Code 2.1.330 requests 2025-11-25), and that revision allows a server to support both styles, so adding it can wait until clients start using it.

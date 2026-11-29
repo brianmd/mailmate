@@ -13,6 +13,50 @@ class TestMCP < Minitest::Test
 
   S = Mailmate::MCP
 
+  # ---- transport resilience and version negotiation ----
+
+  # Feeds lines to the server loop; returns the parsed responses.
+  def serve(*lines)
+    out = StringIO.new
+    S.run(stdin: StringIO.new(lines.map { _1.is_a?(String) ? _1 : JSON.generate(_1) }.join("\n") + "\n"), stdout: out)
+    out.string.lines.map { JSON.parse(_1) }
+  end
+
+  def test_a_batch_or_bare_value_is_an_invalid_request_and_the_server_keeps_going
+    # Until 2.3.0 either one raised inside handle and killed the server.
+    res = serve('[{"jsonrpc":"2.0","id":1,"method":"ping"}]', "42",
+                { jsonrpc: "2.0", id: 2, method: "ping" })
+    assert_equal [-32600, -32600], res.first(2).map { _1.dig("error", "code") }
+    assert_equal({ "jsonrpc" => "2.0", "id" => 2, "result" => {} }, res.last)
+  end
+
+  def test_initialize_negotiates_the_protocol_version
+    versions = %w[2025-11-25 2025-06-18 2024-11-05 2099-01-01].map do |v|
+      serve({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v } })
+        .first.dig("result", "protocolVersion")
+    end
+    assert_equal %w[2025-11-25 2025-06-18 2024-11-05 2025-11-25], versions
+  end
+
+  def test_initialize_without_usable_params_offers_the_newest_version
+    res = serve({ jsonrpc: "2.0", id: 1, method: "initialize", params: ["x"] })
+    assert_equal S::PROTOCOL_VERSION, res.first.dig("result", "protocolVersion")
+  end
+
+  def test_an_unknown_tool_over_the_protocol_is_a_jsonrpc_error
+    res = serve({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nope" } })
+    assert_equal(-32602, res.first.dig("error", "code"))
+  end
+
+  def test_a_handler_failure_is_an_internal_error_reply_not_a_crash
+    res = S.stub(:dispatch, ->(*) { raise "boom" }) do
+      serve({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search" } },
+            { jsonrpc: "2.0", id: 2, method: "ping" })
+    end
+    assert_equal(-32603, res.first.dig("error", "code"))
+    assert_equal 2, res.last["id"]
+  end
+
   # ---- dispatch resilience ----
 
   def test_dispatch_unknown_tool_is_an_error_not_a_raise

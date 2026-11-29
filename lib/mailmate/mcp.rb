@@ -28,8 +28,26 @@ module Mailmate
   module MCP
     extend self
 
-    PROTOCOL_VERSION = "2024-11-05"
+    # Protocol revisions this server answers to, newest first. `initialize`
+    # echoes the client's requested version when it is listed here and
+    # otherwise offers the newest (the 2025-11-25 lifecycle rule). The
+    # server's behavior is the same under every listed revision: what it
+    # uses (structuredContent and tool titles, 2025-06-18; annotations,
+    # 2025-03-26) is extra fields an older client ignores, and it never
+    # accepted a JSON-RPC batch. Until 2.3.0 it answered 2024-11-05 to
+    # everyone while sending 2025-06-18 fields.
+    #
+    # Not listed: 2026-07-28, the stateless revision with no initialize
+    # handshake, which needs per-request versions, server/discover and
+    # resultType. Clients still open with initialize (Claude Code 2.1.330
+    # requests 2025-11-25), so this server stays in the handshake era.
+    SUPPORTED_PROTOCOL_VERSIONS = %w[2025-11-25 2025-06-18 2025-03-26 2024-11-05].freeze
+    PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS.first
     SERVER_NAME      = "mailmate"
+
+    def negotiate_protocol_version(requested)
+      SUPPORTED_PROTOCOL_VERSIONS.include?(requested) ? requested : PROTOCOL_VERSION
+    end
 
     # Server-level guidance returned from `initialize`. This is the gem's
     # operational doctrine — the things a caller must know to drive MailMate
@@ -377,18 +395,29 @@ module Mailmate
           write(stdout, jsonrpc_error(nil, -32700, "Parse error: #{e.message}"))
           next
         end
+        # A batch (JSON array) or a bare value is valid JSON but not a
+        # request. It used to reach handle, raise there, and kill the
+        # server, taking every tool away for the rest of the session.
+        unless msg.is_a?(Hash)
+          what = msg.is_a?(Array) ? "JSON-RPC batches are not supported" : "expected a JSON object"
+          write(stdout, jsonrpc_error(nil, -32600, "Invalid Request: #{what}"))
+          next
+        end
         handle(msg, stdout)
       end
       0
     end
 
+    TOOL_NAMES = TOOLS.map { _1[:name] }.freeze
+
     def handle(msg, stdout)
       method = msg["method"]
       id     = msg["id"]
+      params = msg["params"].is_a?(Hash) ? msg["params"] : {}
       case method
       when "initialize"
         write(stdout, jsonrpc_result(id, {
-          protocolVersion: PROTOCOL_VERSION,
+          protocolVersion: negotiate_protocol_version(params["protocolVersion"]),
           capabilities:    { tools: {} },
           serverInfo:      { name: SERVER_NAME, version: Mailmate::VERSION },
           instructions:    INSTRUCTIONS,
@@ -398,15 +427,24 @@ module Mailmate
       when "tools/list"
         write(stdout, jsonrpc_result(id, { tools: TOOLS }))
       when "tools/call"
-        params = msg["params"] || {}
-        result = dispatch(params["name"], params["arguments"] || {})
-        write(stdout, jsonrpc_result(id, result))
+        # An unknown tool is a protocol error (2025-11-25, server/tools);
+        # a tool that ran and failed is a result with isError.
+        unless TOOL_NAMES.include?(params["name"])
+          write(stdout, jsonrpc_error(id, -32602, "Unknown tool: #{params["name"].inspect}"))
+          return
+        end
+        args = params["arguments"].is_a?(Hash) ? params["arguments"] : {}
+        write(stdout, jsonrpc_result(id, dispatch(params["name"], args)))
       when "ping"
         write(stdout, jsonrpc_result(id, {}))
       else
         # Unknown method — error if it has an id (request), drop if not.
         write(stdout, jsonrpc_error(id, -32601, "Method not found: #{method}")) unless id.nil?
       end
+    rescue StandardError => e
+      # Last line of defense for the persistent server: a request that
+      # breaks the handler gets an error reply, and the loop goes on.
+      write(stdout, jsonrpc_error(id, -32603, "Internal error: #{e.class}: #{e.message}")) unless id.nil?
     end
 
     def dispatch(name, args)

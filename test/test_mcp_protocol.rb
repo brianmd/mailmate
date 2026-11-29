@@ -55,10 +55,11 @@ class TestMcpProtocol < Minitest::Test
 
   # Starts the server once, sends initialize, tools/list and every CALL,
   # and returns { "initialize" => result, "tools/list" => result, name => result }.
-  def converse
+  # A JSON-RPC error response appears as { "error" => {...} } in place of a result.
+  def converse(protocol_version: "2025-11-25")
     requests = [
       { jsonrpc: "2.0", id: 0, method: "initialize",
-        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+        params: { protocolVersion: protocol_version, capabilities: {}, clientInfo: { name: "test", version: "0" } } },
       { jsonrpc: "2.0", method: "notifications/initialized" },
       { jsonrpc: "2.0", id: 1, method: "tools/list" },
     ]
@@ -78,17 +79,24 @@ class TestMcpProtocol < Minitest::Test
     end
     assert_equal requests.count { _1[:id] }, responses.size, "one response per request, none for notifications"
 
-    by_id = responses.to_h { [_1["id"], _1["result"]] }
+    by_id = responses.to_h { |r| [r["id"], r["result"] || { "error" => r["error"] }] }
     names = ["initialize", "tools/list", *CALLS.keys]
     names.each_with_index.to_h { |n, i| [n, by_id.fetch(i)] }
   end
 
   def text_of(result) = result["content"].map { _1["text"] }.join
 
+  def test_initialize_echoes_a_supported_version_and_offers_the_newest_otherwise
+    assert_equal "2025-11-25", converse["initialize"]["protocolVersion"]
+    assert_equal "2025-06-18", converse(protocol_version: "2025-06-18")["initialize"]["protocolVersion"]
+    assert_equal "2025-11-25", converse(protocol_version: "2099-01-01")["initialize"]["protocolVersion"]
+  end
+
   def test_every_result_follows_the_text_and_structured_content_rule
     results = converse
     CALLS.each_key do |name|
       r = results[name]
+      next if r.key?("error") # a protocol error, not a tool result
       assert_kind_of Array, r["content"], "#{name}: content must be an array"
       assert(r["content"].all? { _1["type"] == "text" }, "#{name}: text content only")
       next unless r.key?("structuredContent")
@@ -144,6 +152,6 @@ class TestMcpProtocol < Minitest::Test
     assert results["resolve404"]["isError"]
     assert_includes text_of(results["mailboxes"]), "INBOX"
     refute results["tags"]["isError"], text_of(results["tags"])
-    assert results["unknown"]["isError"]
+    assert_equal(-32602, results["unknown"].dig("error", "code"), "an unknown tool is a protocol error (2025-11-25)")
   end
 end

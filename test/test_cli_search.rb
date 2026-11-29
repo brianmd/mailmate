@@ -1244,4 +1244,63 @@ class TestCliSearchLimitAndSort < Minitest::Test
     refute_includes err, "stats:"
     assert_includes err, "unknown field"
   end
+
+  # ---- --format json|yaml ----
+
+  # Runs mmsearch with --format; returns [stdout, stderr, exit code].
+  def run_format(format, fields, *argv, query: "")
+    code = nil
+    out, err = capture_io { code = S.run([query, fields, *argv, "--format", format]) }
+    [out, err, code]
+  end
+
+  def test_json_format_is_one_document_with_rows_keyed_by_field
+    with_limit_fixture do
+      out, err, code = run_format("json", "id from", "--limit", "2")
+      assert_equal 0, code
+      assert_empty err, "everything the run says belongs in the document"
+      doc = JSON.parse(out)
+      assert_equal 1, doc["schema"]
+      assert_equal %w[id from], doc["fields"]
+      assert_equal [{ "id" => "2", "from" => "bob@example.com" },
+                    { "id" => "1", "from" => "alice@example.com" }], doc["rows"]
+      assert_equal 30, doc["stats"]["matches"], "the stats object stands in for the [limit] prose"
+      assert_equal 2,  doc["stats"]["returned"]
+      assert_equal [], doc["notices"]
+    end
+  end
+
+  def test_json_format_carries_stderr_notices_one_string_each
+    with_limit_fixture do
+      out, err, code = run_format("json", "id", query: "from:alice")
+      assert_equal 0, code
+      assert_empty err
+      notices = JSON.parse(out)["notices"]
+      assert_equal 1, notices.size, "a multi-line warn is one notice"
+      assert_match(/\Atranslated foreign search syntax.*\n.*from:alice/m, notices.first)
+    end
+  end
+
+  def test_yaml_format_is_the_same_object_as_json
+    with_limit_fixture do
+      json, = run_format("json", "id from date", "--limit", "3", query: "from:bob")
+      yaml, = run_format("yaml", "id from date", "--limit", "3", query: "from:bob")
+      assert_equal JSON.parse(json), YAML.safe_load(yaml)
+    end
+  end
+
+  def test_format_failure_writes_no_document_and_speaks_on_stderr
+    with_limit_fixture do
+      out, err, code = run_format("json", "id bogus")
+      assert_equal 2, code
+      assert_empty out
+      assert_includes err, "Unknown field(s): bogus"
+    end
+  end
+
+  def test_format_rejects_an_unknown_value_as_a_usage_error
+    _, err, code = run_format("xml", "id")
+    assert_equal 2, code
+    assert_includes err, "invalid argument: --format xml"
+  end
 end

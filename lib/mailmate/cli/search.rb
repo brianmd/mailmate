@@ -5,6 +5,7 @@ require "optparse"
 require "date"
 require "csv"
 require "json"
+require "yaml"
 require "stringio"
 
 module Mailmate
@@ -89,7 +90,7 @@ module Mailmate
           mailbox: "all", limit: nil, offset: 0, scan_limit: nil, limit_by: DEFAULT_LIMIT_BY,
           headers_only: false, all: false,
           exclude_quoted: false,
-          header: true, align: true, sort: DEFAULT_SORT, stats: false,
+          header: true, align: true, sort: DEFAULT_SORT, stats: false, format: "csv",
         }
 
         parser = build_parser(opts)
@@ -100,6 +101,7 @@ module Mailmate
           return 2
         end
 
+        return run_document(argv, opts) unless opts[:format] == "csv"
         return search(argv, opts) unless opts[:stats]
 
         # --stats promises one machine-readable line FIRST on stderr, but
@@ -118,6 +120,68 @@ module Mailmate
           $stderr.puts "#{STATS_PREFIX}#{JSON.generate(opts[:stats_result])}" if opts[:stats_result]
           $stderr.print held.string
         end
+      end
+
+      # `--format json|yaml`: ONE document on stdout carrying everything the
+      # CSV run says across both streams: the stats object, the field list,
+      # the rows (one object per row, keyed by field name), and every notice
+      # the run would have written to stderr (translation, dead-branch and
+      # zero-result hints), one string per notice. Nothing is left on stderr
+      # on success, because a consumer reading only the document (an MCP
+      # client that shows only structuredContent, say) must not lose a
+      # notice. JSON and YAML are two spellings of the same object; the
+      # stats are the `--stats` object, so `--stats` adds nothing here. A
+      # failed run (usage error, unknown field, no mailbox) writes no
+      # document and says why on stderr, exactly as the CSV run does.
+      FORMATS = %w[csv json yaml].freeze
+      DOCUMENT_SCHEMA = 1
+
+      # Records each write separately, so one `warn` stays one notice even
+      # when it spans lines.
+      class NoticeCollector < StringIO
+        attr_reader :notices
+
+        def initialize
+          super
+          @notices = []
+        end
+
+        def write(*parts)
+          @notices << parts.join.chomp
+          super
+        end
+      end
+
+      def run_document(argv, opts)
+        opts[:stats]    = true # fills stats_result; suppresses the [limit] prose it replaces
+        opts[:document] = {}   # emit_output stores fields + rows here instead of printing
+        collector = NoticeCollector.new
+        real_err = $stderr
+        $stderr = collector
+        code =
+          begin
+            search(argv, opts)
+          ensure
+            $stderr = real_err
+          end
+        unless code.zero? && opts[:stats_result]
+          $stderr.print collector.string
+          return code
+        end
+
+        fields = opts[:document][:fields]
+        doc = {
+          schema:  DOCUMENT_SCHEMA,
+          stats:   opts[:stats_result],
+          fields:  fields,
+          rows:    opts[:document][:rows].map { |cells| fields.zip(cells).to_h },
+          notices: collector.notices,
+        }
+        # One object, two spellings: round-trip through JSON so YAML sees
+        # plain string keys and the two can never disagree on content.
+        plain = JSON.parse(JSON.generate(doc))
+        $stdout.puts(opts[:format] == "yaml" ? YAML.dump(plain) : JSON.generate(plain))
+        0
       end
 
       # The `--stats` contract: this prefix, then one JSON object, on the
@@ -358,7 +422,8 @@ module Mailmate
         OptionParser.new do |o|
           o.banner = "Usage: mmsearch [search-string] [fields] [options]"
           o.separator ""
-          o.separator "Search MailMate's `.eml` files. Output is CSV with column-aligned padding."
+          o.separator "Search MailMate's `.eml` files. Output is CSV with column-aligned padding,"
+          o.separator "or one JSON/YAML document with --format."
           o.separator ""
           o.separator "POSITIONAL ARGS"
           o.separator "  search-string  Quicksearch expression. Default: 'd 1d'. Pass '' to disable."
@@ -390,6 +455,8 @@ module Mailmate
                "Order of the emitted rows. asc|desc|none alone mean date; or any output field, e.g. from, subject:desc (bare date/time = desc, text keys = asc). Ties break newest-first. Default: date:asc") { |v| opts[:sort] = parse_order(v, allow_none: true) }
           o.on("--stats",
                "Write one machine-readable line FIRST on stderr — stats: {\"schema\":1,\"matches\":M,\"returned\":N,\"scan_capped\":false,...} — in place of the [limit]/[scan-limit] prose. Keys are additive-only; other stderr follows it.") { opts[:stats] = true }
+          o.on("--format FMT", FORMATS,
+               "csv (default) | json | yaml. json/yaml write ONE document on stdout: {schema, stats, fields, rows: [{field: value}], notices: [...]}, i.e. the --stats object, one object per row, and every stderr notice. --no-header, --no-align and --stats don't apply.") { |v| opts[:format] = v }
           o.on("--european",
                "Slash dates are day-first: d 9/8/2026 = Aug 9 (default: month-first American)") { opts[:european] = true }
           o.separator ""
@@ -1550,6 +1617,12 @@ module Mailmate
       end
 
       def emit_output(rows, fields, opts)
+        if opts[:document]
+          opts[:document][:fields] = fields
+          opts[:document][:rows]   = rows
+          return
+        end
+
         header_row = fields.map { |f| HEADER_LABELS[f] || f }
 
         if opts[:align]

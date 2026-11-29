@@ -1,0 +1,141 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+require "mailmate/mcp"
+
+# The MCP tools are thin adapters: each one turns its JSON arguments into an
+# argv and runs the matching CLI in-process. The tests in test_mcp.rb check
+# specific mappings against hand-written expectations with the CLI stubbed
+# out, so a CLI flag renamed or removed would leave them green while every
+# real call failed. This file closes that gap generically, for every tool
+# and every property in its inputSchema:
+#
+#   1. the property is CONSUMED: changing its value changes what reaches
+#      the CLI (argv or stdin), so no schema property is silently dropped;
+#   2. every argv the adapter builds is accepted by the CLI's REAL parser.
+#
+# A new tool fails here until it is given a row in PARSERS.
+class TestMcpContract < Minitest::Test
+  S   = Mailmate::MCP
+  CLI = Mailmate::CLI
+
+  # mm-send / mm-draft hand everything but their own flags to emate, so
+  # there is no parser of ours to run. Their own flags come from the code;
+  # the emate flags the adapter may use are listed here, from `emate mailto
+  # --help`.
+  EMATE_FLAGS = %w[-f -t -c -b -s --header --send-now].freeze
+  SEND_FLAGS  = (CLI::Send::PARENT_FLAGS.keys + %w[--no-quote] + EMATE_FLAGS).freeze
+
+  send_check = lambda do |argv|
+    unknown = argv.select { |a| a.start_with?("-") } - SEND_FLAGS
+    raise OptionParser::InvalidOption, unknown.join(" ") unless unknown.empty?
+  end
+
+  # tool => [the CLI module it must run, a lambda that parses an argv with
+  # that CLI's real option parser and raises on anything it rejects].
+  PARSERS = {
+    "search"         => [CLI::Search,    ->(argv) { CLI::Search.build_parser({}).parse!(argv) }],
+    "message"        => [CLI::Message,   ->(argv) { CLI::Message.parse_options(argv) }],
+    "resolve_id"     => [CLI::Message,   ->(argv) { CLI::Message.parse_options(argv) }],
+    "modify"         => [CLI::Modify,    ->(argv) { CLI::Modify.parse_options(argv) }],
+    "verify"         => [CLI::Verify,    ->(argv) { CLI::Verify.build_parser({}).parse!(argv) }],
+    "open"           => [CLI::Open,      ->(argv) { CLI::Open.parse_options(argv) }],
+    "list_mailboxes" => [CLI::Mailboxes, ->(argv) { CLI::Mailboxes.parse_options(argv) }],
+    "list_tags"      => [CLI::Tags,      ->(argv) { CLI::Tags.parse_options(argv) }],
+    "send"           => [CLI::Send,      send_check],
+    "draft"          => [CLI::Draft,     send_check],
+  }.freeze
+
+  # Values the generic samples can't guess: strings the CLI validates.
+  SAMPLE_OVERRIDES = {
+    "search" => { "limit_by" => ["date:asc", "from"], "sort" => ["from", "subject:desc"] },
+    "modify" => { "actions" => [["read"], ["flag"]] },
+  }.freeze
+
+  # Properties that only take effect alongside another one.
+  CONTEXT = {
+    "send"  => { "quote" => { "reply_to" => "42" } },
+    "draft" => { "quote" => { "reply_to" => "42" } },
+  }.freeze
+
+  def test_every_tool_has_a_contract_row
+    assert_equal S::TOOLS.map { _1[:name] }.sort, PARSERS.keys.sort
+  end
+
+  S::TOOLS.each do |tool|
+    name = tool[:name]
+    props = tool[:inputSchema][:properties] || {}
+
+    define_method("test_#{name}_runs_its_cli_and_its_argv_parses") do
+      mod, parse = PARSERS.fetch(name)
+      props.each_key do |prop|
+        samples(name, prop, props[prop]).each do |value|
+          seen = capture(name, args_with(name, tool, prop => value))
+          next if seen.nil? # refused before reaching the CLI (e.g. no recipient)
+
+          assert_equal mod, seen[:mod], "#{name} must run #{mod}"
+          begin
+            parse.call(seen[:argv].dup)
+          rescue OptionParser::ParseError => e
+            flunk "#{name}(#{prop}: #{value.inspect}) built #{seen[:argv].inspect}, which #{mod} rejects: #{e.message}"
+          end
+        end
+      end
+    end
+
+    props.each do |prop, schema|
+      define_method("test_#{name}_consumes_#{prop}") do
+        required = Array(tool[:inputSchema][:required]).include?(prop.to_s)
+        values = samples(name, prop, schema)
+        values = [:absent, *values] unless required
+        seen = values.map do |v|
+          args = args_with(name, tool, v == :absent ? {} : { prop => v })
+          args.delete(prop.to_s) if v == :absent
+          capture(name, args)&.values_at(:argv, :stdin)
+        end
+        assert seen.uniq.size > 1,
+               "#{name}: no value of #{prop} changed the argv or stdin reaching the CLI " \
+               "(tried #{values.inspect}); the property is silently dropped"
+      end
+    end
+  end
+
+  private
+
+  # Two distinct sample values per property, by schema type.
+  def samples(tool, prop, schema)
+    override = SAMPLE_OVERRIDES.dig(tool, prop.to_s)
+    return override if override
+    return schema[:enum] if schema[:enum]
+
+    case schema[:type]
+    when "boolean" then [true, false]
+    when "integer" then [3, 7]
+    when "number"  then [2.5, 4.0]
+    when "array"
+      schema.dig(:items, :type) == "object" ? [[{ "eml_id" => 1 }], [{ "eml_id" => 2 }]] : [["/tmp/a.pdf"], ["/tmp/b.pdf"]]
+    else ["sample-#{prop}", "other-#{prop}"]
+    end
+  end
+
+  # Required properties filled with their first sample, plus a recipient for
+  # the compose tools, plus any context the property needs, plus `extra`.
+  def args_with(name, tool, extra)
+    props = tool[:inputSchema][:properties]
+    base = Array(tool[:inputSchema][:required]).to_h { |r| [r, samples(name, r, props[r.to_sym]).first] }
+    base["to"] = "someone@example.com" if %w[send draft].include?(name)
+    extra.each_key { |k| base.merge!(CONTEXT.dig(name, k.to_s) || {}) }
+    base.merge(extra.transform_keys(&:to_s))
+  end
+
+  # What dispatch hands the CLI: the module, the argv, and stdin if piped.
+  def capture(name, args)
+    seen = nil
+    fake = lambda do |mod, argv|
+      seen = { mod: mod, argv: argv.dup, stdin: $stdin.is_a?(StringIO) ? $stdin.string : nil }
+      { content: [{ type: "text", text: "" }], isError: false }
+    end
+    S.stub(:run_cli, fake) { S.dispatch(name, args) }
+    seen
+  end
+end
